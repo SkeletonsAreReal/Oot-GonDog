@@ -190,21 +190,174 @@ void o2n_saltynx_bind(int has_color, uint32_t depth_w, uint32_t depth_h);
 void o2n_saltynx_viewport(float x, float y, float w, float h);
 void o2n_saltynx_scissor(int32_t x, int32_t y, int32_t w, int32_t h);
 
-/* Frame generation (nvn_dk.c fg_present): for how many refreshes the made
-   picture stays (*made) and the frame after it (*own). ms: the time since the
-   game's present before; waited_ms: how much of it the presents waited for a
-   free swapchain image, which is the display's pace and not the game's work;
-   took: the work between presents, smoothed (kept by the caller); want: the
-   game's own present interval. Counting the wait as work held a game at 20
-   frames a second for good: 50 ms asked for three refreshes, and three
-   refreshes are 50 ms. */
-static inline void o2n_fg_hold(float *took, bool near, float ms, float waited_ms, int32_t want,
-                               int32_t *made, int32_t *own)
+/* Frame generation (nvn_dk.c fg_make, nvn_framegen.c). */
+#define O2N_FG_MADE_MAX 3u
+typedef struct {
+    const char *name;
+    uint32_t made;  /* pictures made for a frame, at most */
+    uint32_t steps; /* fgflow's finer steps */
+    uint32_t last;  /* the finest motion level: 0 all, 1 leaves the last pass out */
+    float soft;     /* over 0: every motion tried is blended, by how well it fits */
+} O2nFgProfile;
+#define O2N_FG_PROFILES 5u
+
+/* The menu's word (O2N_LIVE_SMOOTH): 0 off, 1 to 5. On videos of the game
+   (framegen/fg114.py) a wider or longer search gave nothing, leaving out the
+   last level cost 0.2 dB and the blend won 0.3 dB. framegen/img117.py: a blend
+   of 6 over all the motions tried, 0.5 dB, and next to none of the specks. */
+static inline const O2nFgProfile *o2n_fg_profile(uint32_t word)
 {
-    float work = ms > waited_ms ? ms - waited_ms : 0.0f;
-    *took = !near ? 33.3f : *took + (work - *took) * 0.125f;
-    int32_t a = (int32_t)(*took / 16.667f * 0.5f + 0.6f);
-    a = a < 1 ? 1 : a > 4 ? 4 : a;
-    *made = a;
-    *own = want - a > 1 ? want - a : 1;
+    static const O2nFgProfile k[O2N_FG_PROFILES] = {
+        {"low", 1, 1, 1, 6.0f},  {"medium", 1, 2, 1, 6.0f}, {"quality", 1, 2, 0, 6.0f},
+        {"high", 2, 2, 0, 6.0f}, {"extreme", 3, 2, 0, 6.0f},
+    };
+    return !word ? NULL : &k[(word <= O2N_FG_PROFILES ? word : O2N_FG_PROFILES) - 1u];
+}
+
+/* The pictures of one frame, at most: the made ones, or the frame's copy. */
+#define O2N_FG_SHOWN (O2N_FG_MADE_MAX + 1u)
+#define O2N_FG_REFRESH 16.6667f
+typedef struct {
+    float took, dev; /* ms of work between presents, smoothed, and how far off they are */
+    float phase;     /* where the next picture stands between this frame and the next */
+    bool making;
+    int32_t hold;    /* the one before */
+} O2nFgPace;
+typedef struct {
+    uint32_t n;             /* pictures to make; 0: the frame itself is shown */
+    float at[O2N_FG_SHOWN]; /* where each stands between the two frames, 0 to under 1 */
+    int32_t hold;           /* refreshes each stays */
+    float span;             /* ms of display time from one frame to the next */
+} O2nFgPlan;
+
+/* What a frame shows. ms: the time since the game's present before;
+   waited_ms: how much of it the presents waited for a free swapchain image,
+   which is the display's pace and not the game's work (counting it as work
+   held a game at 20 frames a second for good: 50 ms asked for three
+   refreshes, and three refreshes are 50 ms); want: the game's own present
+   interval; near: the frame before is recent; cap: refreshes a picture stays
+   at least (1: 60 a second, 2: 30); most: pictures a frame; lead_ms: how long
+   before a picture at place 0 was due the last frame was done (o2n_fg_lead;
+   *known).
+
+   Every picture stands the same step further on in the game's motion than
+   the one before, across frames, and stays as long: prueba115 split each
+   frame by itself, in 3 or in 4 by turns, and the motion went in uneven
+   steps. The display keeps a reserve for the frames that take longer: with
+   less lead than wanted a frame gets a little more display time, with more a
+   little less. */
+static inline void o2n_fg_plan(O2nFgPace *s, uint32_t most, int32_t cap, bool near, float ms,
+                               float waited_ms, int32_t want, bool known, float lead_ms,
+                               O2nFgPlan *p)
+{
+    const float work = ms > waited_ms ? ms - waited_ms : 0.0f;
+    most = most < 1u ? 1u : most > O2N_FG_SHOWN ? O2N_FG_SHOWN : most;
+    if (!near) {
+        s->took = 33.3f;
+        s->dev = 4.0f;
+        s->making = false;
+    } else {
+        const float off = work > s->took ? work - s->took : s->took - work;
+        s->dev += (off - s->dev) * 0.0625f;
+        s->took += (work - s->took) * 0.0625f;
+    }
+    float r = s->took / O2N_FG_REFRESH;
+    r = r < (float)want ? (float)want : r;
+    r = r < 1.0f ? 1.0f : r > 9.0f ? 9.0f : r;
+    p->hold = cap < 1 ? 1 : cap;
+    /* Slower pictures only when most of them do not fill the frame; back with
+       room to spare, so that it does not change by turns. */
+    while (r > (float)p->hold * ((float)most + (p->hold < s->hold ? -0.25f : 0.1f))) {
+        p->hold++;
+    }
+    s->hold = p->hold;
+    const float per = r / (float)p->hold;
+    s->making = near && most > 1u && per > (s->making ? 1.05f : 1.12f);
+    p->n = 0;
+    if (!s->making) {
+        p->hold = want < 1 ? 1 : want; /* a frame of the game's for each picture */
+        p->span = (float)p->hold * O2N_FG_REFRESH;
+        s->phase = 1.0f / (per > 1.0f ? per : 1.0f); /* this frame is shown: go on from it */
+        s->phase = s->phase > 0.95f ? 0.0f : s->phase;
+        return;
+    }
+    if (known) {
+        float aim = 8.0f + 1.5f * s->dev;
+        aim = aim > 30.0f ? 30.0f : aim;
+        float add = (aim - lead_ms) / O2N_FG_REFRESH * 0.15f;
+        add = add > 0.12f * r ? 0.12f * r : add < -0.12f * r ? -0.12f * r : add;
+        r += add;
+    }
+    const float step = (float)p->hold / r;
+    float at = s->phase < 0.0f ? 0.0f : s->phase;
+    while (at < 0.9999f && p->n < most) {
+        p->at[p->n++] = at;
+        at += step;
+    }
+    s->phase = at < 1.0f ? 0.0f : at - 1.0f;
+    if (!p->n) { /* the place fell past this frame: at its end */
+        p->at[p->n++] = 0.999f;
+        s->phase = step;
+    }
+    p->span = r * O2N_FG_REFRESH;
+}
+
+/* The display's side, in ms on one clock. grid: a refresh; free: when the
+   next picture may go up; up: when the last ones did or will. The runtime does
+   not see the refreshes: it sees how many pictures the display has not taken
+   yet each time it sends one (o2n_fg_seen), and moves the model a little
+   whenever that is not what it has. */
+#define O2N_FG_UPS 8u
+typedef struct {
+    double grid, free, up[O2N_FG_UPS];
+    int32_t hold;          /* the last picture's */
+    uint32_t at, off;      /* off: looks that did not agree */
+    uint32_t shown, again; /* pictures; refreshes that showed the one before once more */
+} O2nFgScreen;
+
+/* A picture sent at now, done by then, staying hold refreshes: when it goes up. */
+static inline double o2n_fg_sent(O2nFgScreen *d, double now, int32_t hold)
+{
+    const double from = d->free > now + 0.5 ? d->free : now + 0.5;
+    double k = (from - d->grid) / (double)O2N_FG_REFRESH;
+    /* A due time of this model's own is on the grid but for its drift. */
+    int64_t n = (int64_t)(from == d->free ? k + 0.5 : k + 0.999);
+    const double up = d->grid + (double)n * (double)O2N_FG_REFRESH;
+    if (d->free > 0.0 && up > d->free && up - d->free < 200.0) {
+        d->again += (uint32_t)((up - d->free) / (double)O2N_FG_REFRESH + 0.5);
+    }
+    d->shown++;
+    d->up[d->at++ % O2N_FG_UPS] = up;
+    d->hold = hold;
+    d->free = up + (double)hold * (double)O2N_FG_REFRESH;
+    return up;
+}
+
+/* The display had left pictures to take at now, after o2n_fg_sent. */
+static inline void o2n_fg_seen(O2nFgScreen *d, double now, uint32_t left)
+{
+    uint32_t mine = 0;
+    for (uint32_t i = 0; i < O2N_FG_UPS; i++) {
+        mine += d->up[i] > now;
+    }
+    /* Never further ahead than what the display has left can last. */
+    const double most = now + (double)(left + 1u) * (double)d->hold * (double)O2N_FG_REFRESH;
+    d->free = d->free > most ? most : d->free;
+    if (mine == left) {
+        return;
+    }
+    d->off++;
+    const double by = mine > left ? -0.5 : 0.5;
+    d->grid += by;
+    d->free += by;
+    for (uint32_t i = 0; i < O2N_FG_UPS; i++) {
+        d->up[i] += by;
+    }
+}
+
+/* The lead of a frame done at now, whose first picture stands at place at. */
+static inline float o2n_fg_lead(const O2nFgScreen *d, double now, float at, float span)
+{
+    const double l = d->free - (double)(at * span) - now;
+    return l > 100.0 ? 100.0f : l < -100.0 ? -100.0f : (float)l;
 }

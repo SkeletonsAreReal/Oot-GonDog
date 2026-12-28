@@ -1525,6 +1525,27 @@ static void hold_args(uint64_t a)
 /* Upstream's raw global memory (window shaders): the model has none. */
 static uint32_t g_raw_gen = 1;
 
+/* Newer parts of nvn_dk.c that these draws only touch. */
+#include "o2n/gputune.h"
+#include "../common/gputune.c"
+static bool g_half_flat;
+static uint32_t g_hp_want;
+/* gpu_queue_prio: no second channel here. */
+static uint32_t g_qp_mode;
+static void qp_set(bool high) { (void)high; }
+#define half_draw(q, ps, whole) ((void)(q), (void)(ps), (void)(whole))
+bool o2n_menu_measuring(void)
+{
+    return false;
+}
+/* nvn_dk.c sh_use with shader_code_keep_mib off: the shader as it is. */
+static const DkShader *sh_use(NvnQueueHost *q, DkCmdBuf cb, const NvnShader *s)
+{
+    (void)q;
+    (void)cb;
+    return &s->shader;
+}
+
 #include "mesh_batch.inc"
 
 static uint64_t ring_now(void)
@@ -2293,6 +2314,12 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
     o2n_nvn_set_mesh_hidden(O2N_MESH_HIDDEN_ON, hidden, nhidden);
     o2n_nvn_set_mesh_light(O2N_MESH_LIGHT_ON);
     for (uint32_t f = 0; f < frames; f++) {
+        /* gpu_tune turns them on and off between frames; every way of batching sees the same turns. */
+        if (seed % 3 == 0 && f % 3 == 2) {
+            const uint32_t b = (seed * 2654435761u ^ f * 40503u) >> 9;
+            g_mh_on = b & 1u;
+            g_ml_on = b >> 1 & 1u;
+        }
         g_pass_on = f == 5; /* a timed frame: its first mesh draws run alone */
         for (uint32_t i = 0, n = 1 + rnd(&g_game, 2); i < n; i++) {
             submit(0, 2 + rnd(&g_game, 4));

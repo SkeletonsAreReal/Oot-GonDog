@@ -137,6 +137,7 @@ bool o2n_nvn_serve_early(void);
 /* The game window has a free image, or gets one within ns (true also when
    that cannot be told). Service thread. */
 bool o2n_gfx_image_wait(uint64_t ns);
+uint32_t o2n_gfx_images_left(void); /* pictures the display had yet to take at the last present */
 /* Queued NVN work has not all run. Any thread (nvn.c). */
 bool o2n_nvn_post_busy(void);
 /* gpu_present_wait = game: a queued present waits for a swapchain image
@@ -191,6 +192,13 @@ void o2n_nvn_selftest(void);
 /* Opens the clock sessions the frame pacing summaries read (clkrst). At
    boot, while the runtime's sm session is open; logs the clocks. */
 void o2n_nvn_clocks_open(void);
+/* cpu_mhz, gpu_mhz and gpu_mhz_docked (o2n/config.h). want: at boot, before the first keep.
+   keep: asks for the clocks that run slower; the supervisor, about once a second.
+   focus: 1 in focus, else the clock found before goes back (HOME and a run
+   closed from there); any runtime or game thread, its TLS buffer is kept. */
+void o2n_nvn_clocks_want(uint32_t cpu_mhz, uint32_t gpu_mhz, uint32_t gpu_mhz_docked);
+void o2n_nvn_clocks_keep(void);
+void o2n_nvn_clocks_focus(int focus);
 
 /* Movie frames in native-texture mode (movie.c, game threads). The client
    hands its NVNtexture object and an NVNsync.
@@ -233,6 +241,7 @@ void o2n_nvn_pool_spans_pack(void (*fn)(void *ctx, uint64_t addr, uint64_t size)
    little memory is free. o2n_nvn_pack_held: whether a GPU block is being made
    over the range; asked after the chunk was marked packed and a fence. */
 void o2n_nvn_pack_pools_on(bool on);
+void o2n_nvn_pack_parts_on(bool on); /* memory_pack_parts */
 bool o2n_nvn_pack_pools(void);
 bool o2n_nvn_pack_held(uint64_t addr, uint64_t size);
 /* For RAM compression (o2n/zram.h), with o2n_nvn_gpu_pools_on: fn(ctx,
@@ -357,6 +366,12 @@ void o2n_nvn_raw_on(bool on);
 void o2n_nvn_set_mesh_hidden(uint32_t mode, const uint64_t *keys, uint32_t n);
 /* gpu_mesh_light (o2n/config.h, O2N_MESH_LIGHT_*). Boot, before the game. */
 void o2n_nvn_set_mesh_light(uint32_t mode);
+/* gpu_tune (o2n/config.h). Boot, after the two above. */
+void o2n_nvn_set_gpu_tune(bool on);
+/* gpu_queue_prio (o2n/config.h). Boot, before gpu_tune. */
+void o2n_nvn_set_queue_prio(uint32_t mode);
+/* gpu_mesh_bench (o2n/config.h). Boot, before the self-test. */
+void o2n_nvn_set_gpu_mesh_bench(bool on);
 
 /* gpu_bind_cache (o2n/config.h, O2N_BIND_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_bind_cache(uint32_t mode);
@@ -440,6 +455,17 @@ void o2n_nvn_set_fog_grid(uint32_t percent, bool alternate);
 void o2n_nvn_set_fog_flat(bool on);
 /* frame_generation (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_frame_generation(bool on);
+/* The menu may turn it on: its memory is made at the first present. Boot. */
+void o2n_nvn_smooth_can(void);
+/* From the menu, any thread: on or off from the next present. */
+void o2n_nvn_set_sharp(uint32_t word); /* O2N_LIVE_SHARP */
+void o2n_nvn_set_smooth_cap(uint32_t refreshes); /* O2N_LIVE_SMOOTH_CAP */
+void o2n_nvn_set_smooth(uint32_t profile); /* o2n/fpsblock.h o2n_fg_profile */
+/* From the menu, any thread: a float's bits, the word of the support buffer
+   that the plants' list shaders read (tools/shaders/o2n_lean.py): 0 all the
+   leaves, more of it fewer and larger ones far away. */
+#define O2N_LEAN_AT 0xF08u
+void o2n_nvn_set_lean(uint32_t bits);
 /* gpu_dispatch_every (o2n/config.h, o2n/every.h). */
 void o2n_nvn_set_every(const O2nEvery *lines, uint32_t n);
 /* gpu_log_textures (o2n/config.h). */
@@ -492,9 +518,13 @@ void o2n_nvn_set_block_thread(bool on);
 bool o2n_nvn_request_held(void);
 /* gpu_mesh_learn_room (o2n/config.h). */
 void o2n_nvn_set_mesh_learn_room(bool on);
+/* gpu_guard (o2n/config.h). Boot, before the device. */
+void o2n_nvn_set_guard(bool on);
 /* shader_code_ahead (o2n/config.h, o2n/codeblk.h O2N_CODE_AHEAD_*) and
    shader_code_small. Boot. */
 void o2n_nvn_set_code_ahead(uint32_t mode, bool small);
+/* shader_code_keep_mib (o2n/config.h), 0 off. Boot. */
+void o2n_nvn_set_code_keep(uint32_t mib);
 /* gpu_queue_scratch_kib (o2n/config.h): 0, or the most KiB of scratch per
    warp the first queue gets. Boot, before the game makes a device. */
 void o2n_nvn_set_queue_scratch(uint32_t kib);
@@ -535,6 +565,10 @@ void o2n_nvn_set_mesh_thin(const uint64_t *keys, const uint8_t *by, uint32_t n);
 /* gpu_hide_pieces (o2n/config.h): pieces that show fewer than n pixels are
    left out; 0 off. Before the game runs. */
 void o2n_nvn_set_hide_pieces(uint32_t n);
+/* The 3D with half the pixels across worked out, edges whole (nvn_dk.c
+   half_set). _can: before the first shader loads; _set: from the next frame. */
+void o2n_nvn_half_can(void);
+void o2n_nvn_set_half(bool on, bool full); /* full: passes of the whole size too */
 /* gpu_marks: a GPU timestamp before each draw and dispatch, so a GPU fault
    report names the last one the GPU passed (a diagnostic). Boot. */
 void o2n_nvn_set_marks(bool on);

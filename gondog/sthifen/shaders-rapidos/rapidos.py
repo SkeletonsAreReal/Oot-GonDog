@@ -31,7 +31,7 @@ def uno(a):
     if not os.path.exists(p + ".json"): return k, None, "sin traduccion"
     try:
         with gzip.open(p + ".glsl.gz", "rt") as f: g = f.read()
-        d = compila(nuestro, boost, st, fuente(paso, g), modo, os.path.join(tmp, k))
+        d = compila(nuestro, boost, st, fuente(paso, g), modo, os.path.join(tmp, k), paso)
         if not d or not sp.valid_dksh(d): return k, None, "no compila"
         with open(p + ".json") as f: e = sp.entry(json.load(f), d)[0]
         if sha != "-" and hashlib.sha256(d).hexdigest()[:16] != sha: return k, e, "distinto"
@@ -43,7 +43,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for x in ("extraccion", "salida"): ap.add_argument("--" + x, required=True)
     ap.add_argument("--base")
-    ap.add_argument("--trabajo"); ap.add_argument("--nuestro", default=NUESTRO); ap.add_argument("--boost", default=BOOST); ap.add_argument("--xlate", default=XLATE)
+    ap.add_argument("--trabajo"); ap.add_argument("--nada", help=argparse.SUPPRESS); ap.add_argument("--nuestro", default=NUESTRO); ap.add_argument("--boost", default=BOOST); ap.add_argument("--xlate", default=XLATE)
     ap.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 3) - 2)); op = ap.parse_args()
     for p, q in ((op.nuestro, "./preparar.sh"), (op.boost, "./preparar.sh"), (op.xlate, "./preparar.sh"), (os.path.join(op.extraccion, "shaders.tsv"), "--extraccion"), (op.base or op.nuestro, "--base")):
         if not os.path.exists(p): sys.exit("Falta %s (revisa %s)" % (p, q))
@@ -62,7 +62,8 @@ def main():
     ini = open(perfil + "/shaders.ini").read(); assert ini.count(MALLAS) == 1
     open(perfil + "/shaders.ini", "w").write(re.sub(r"(?m)^maxregs = .*$", "", ini.replace(MALLAS, " light-step")))
     shutil.copy(os.path.join(REPO, "gondog", "sthifen", "prueba80", "one-probe-80.txt"), perfil + "/one-probe.txt")
-    nada = T + "/solo-traducir.sh"; open(nada, "w").write("#!/bin/sh\nexit 1\n"); os.chmod(nada, 0o755)
+    nada = op.nada or T + "/solo-traducir.sh"
+    if not op.nada: open(nada, "w").write("#!/bin/sh\nexit 1\n"); os.chmod(nada, 0o755)
     di("traduciendo..."); constructor(op, perfil, [f[0] for f in filas], T + "/glsl", nada)
     def tanda(fs, gl):
         c = collections.Counter(); mal = []; n = 0

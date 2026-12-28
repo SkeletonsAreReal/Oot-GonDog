@@ -10,6 +10,7 @@
 typedef uint64_t DkGpuAddr;
 typedef uint32_t DkResHandle;
 typedef uintptr_t DkCmdList;
+typedef struct { uint32_t words[8]; } DkMultisampleState; /* carried, never read here */
 typedef struct ModelBlock *DkMemBlock;
 typedef struct ModelCmdBuf *DkCmdBuf;
 typedef struct ModelQueue *DkQueue;

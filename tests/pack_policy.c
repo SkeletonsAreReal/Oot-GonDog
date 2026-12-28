@@ -138,6 +138,40 @@ int main(void)
     CHECK(!o2n_pack_burst_takes(O2N_PACK_HOT_HOLD_S, 11, true, true));
     CHECK(!o2n_pack_burst_takes(O2N_PACK_HOT_HOLD_S, 11, false, true));
 
+    /* memory_pack_keep: left twice as long each time, 8 minutes at most. */
+    CHECK(o2n_pack_hot_held(59, 1, true) && !o2n_pack_hot_held(60, 1, true));
+    CHECK(o2n_pack_hot_held(119, 2, true) && !o2n_pack_hot_held(120, 2, true));
+    CHECK(o2n_pack_hot_held(239, 3, true) && !o2n_pack_hot_held(240, 3, true));
+    CHECK(o2n_pack_hot_held(479, 4, true) && !o2n_pack_hot_held(480, 4, true));
+    CHECK(o2n_pack_hot_held(479, 254, true) && !o2n_pack_hot_held(480, 254, true));
+    CHECK(!o2n_pack_hot_held(0, 4, false) && !o2n_pack_hot_held(0, 0, true));
+    CHECK(o2n_pack_keep_ask(400 * M, 300 * M, 0) == 400 * M);
+    CHECK(o2n_pack_keep_below(192 * M, false) == 192 * M && o2n_pack_keep_to(192 * M, false) == 256 * M);
+    CHECK(o2n_pack_keep_below(192 * M, true) == 256 * M && o2n_pack_keep_to(192 * M, true) == 320 * M);
+    {
+        O2nNear n = {0};
+        for (uint32_t i = 0; i < 65; i++) { /* a third used: it rests */
+            CHECK(o2n_near_on(&n, 100));
+            o2n_near_brought(&n, 3, 100);
+            n.used++;
+        }
+        CHECK(!o2n_near_on(&n, 100) && !o2n_near_on(&n, 159) && o2n_near_on(&n, 160) && n.rests == 1);
+        n = (O2nNear){0};
+        for (uint32_t i = 0; i < 1000; i++) { /* two thirds: it never does */
+            o2n_near_brought(&n, 3, 100);
+            n.used += 2;
+        }
+        CHECK(o2n_near_on(&n, 100) && !n.rests);
+    }
+    {
+        O2nPackPolicy pt = {.thrash = true}, pc = {.thrash = false};
+        CHECK(o2n_pack_keep_rest(&pt, 256 * M, 192 * M) && !o2n_pack_keep_rest(&pt, 255 * M, 192 * M));
+        CHECK(!o2n_pack_keep_rest(&pc, 700 * M, 192 * M) && !o2n_pack_keep_rest(&pt, 700 * M, 0));
+    }
+    CHECK(o2n_pack_keep_ask(400 * M, 200 * M, 192 * M) == 56 * M);
+    CHECK(o2n_pack_keep_ask(10 * M, 200 * M, 192 * M) == 10 * M);
+    CHECK(!o2n_pack_keep_ask(400 * M, 256 * M, 192 * M) && !o2n_pack_keep_ask(0, 0, 192 * M));
+
     /* The guard goes off when a guarded stage finds too little with memory pressed. */
     O2nHotGuard g = {0};
     const uint64_t SHORT = O2N_PACK_GUARD_SHORT, PRESS = O2N_PACK_GUARD_PRESSED_BELOW;

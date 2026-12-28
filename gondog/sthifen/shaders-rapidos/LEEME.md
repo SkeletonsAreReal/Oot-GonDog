@@ -1,18 +1,31 @@
-# Shaders rápidos: los mismos que se usan en las pruebas
+# Shaders rápidos: un comando
 
-Genera en tu PC, **desde tu propia copia del juego**, el `shaders.fix.pack` con el que se prueba este port: misma velocidad y mismo aspecto. Aquí no hay nada del juego, solo la receta (qué pasos lleva cada shader y la huella del resultado).
+Hace en tu PC, **desde tu propia copia del juego**, el `shaders.fix.pack` que más FPS da. Aquí no hay nada del juego, solo la receta: qué pasos lleva cada shader y la huella del resultado.
 
 ## Qué necesitas
-- Linux (o WSL en Windows, sin probar) y unos 3 GB libres.
-- `git meson ninja bison flex`, un compilador de C++, Python 3 con `mako`, y el SDK de [.NET 10](https://dotnet.microsoft.com/download/dotnet/10.0) (con el 8 no sirve). `preparar.sh` te dice si falta algo.
-- La **extracción** de tu juego: la carpeta con `shaders.tsv` y `parts/` que se crea al hacer tu `shaders.pack`. Si ya no la tienes, mira «Extract the shaders» en `docs/usage.md`.
+- Una PC con **Windows o Linux de 64 bits** (x86_64), 8 GB de RAM y unos 4 GB libres.
+- [Python 3.10 o más nuevo](https://www.python.org/downloads/). En Windows, marca «Add python.exe to PATH» al instalarlo.
+- El juego ya funcionando en la tarjeta de tu Switch.
 
 ## Pasos
+1. Baja [`hacer_shaders.py`](https://github.com/sthifen/Oot-GonDog/releases/latest/download/hacer_shaders.py).
+2. Apaga la Switch y mete su tarjeta en la PC.
+3. Abre una terminal en la carpeta donde lo bajaste y escribe:
+
 ```sh
-./preparar.sh          # una sola vez, 1 o 2 minutos
-python3 rapidos.py --extraccion CARPETA_DE_LA_EXTRACCION --salida nuevo
+python hacer_shaders.py
 ```
-Tardó 7 min y medio en un PC de 12 hilos; en uno más lento, más. Copia `nuevo/shaders.fix.pack` junto a tu `shaders.pack` en la consola, y **guarda antes el que tenías**.
+
+En Linux es `python3`. Busca el juego solo, baja las herramientas la primera vez (unos 40 MB) y hace los shaders. Al final pregunta si los copia a la tarjeta; el archivo que tenías queda como `shaders.fix.pack.antes`.
+
+Tarda de 10 a 15 minutos en un PC de 12 hilos; en uno más lento, bastante más. No escribe nada en la tarjeta sin preguntar.
+
+## Si no encuentra el juego
+Dile dónde está la carpeta `oot-test` (la que tiene `game.ini` y `updates`):
+```sh
+python hacer_shaders.py "E:\switch\ounce2nx\games\oot-test"
+```
+Si conectas la consola por cable (MTP), copia antes esa carpeta a la PC: pesa unos 20 GB. Otras opciones: `python hacer_shaders.py --help`.
 
 ## Qué debe decir al final
 `distintos: 0`, `no salieron: 0` y `dañados: 0`. Si dice que tu copia no tiene los shaders de la receta, es otra versión del juego.
@@ -20,5 +33,12 @@ Tardó 7 min y medio en un PC de 12 hilos; en uno más lento, más. Copia `nuevo
 ## Qué cambia
 - Shaders recompilados con mejor orden de instrucciones, unos con el compilador de este repo y otros con el de [Ounce2NX-Boost](https://github.com/RalphElMurr/Ounce2NX-Boost) (MIT).
 - Una sonda de luz en vez de ocho en modelos y follaje; plantas lejanas quietas y con menos hojas.
+- Desde la prueba130, un tope en diez shaders que suman en memoria compartida: uno que no terminaba bajaba la Caverna de los Dodongos a 6 FPS.
+
+En nuestra consola usamos además shaders de prueba que todavía no están en esta receta.
 
 **No compartas el `.pack` que salga: es contenido de tu juego.**
+
+## Para desarrollar
+- `hacer_shaders.py` baja `herramientas-shaders-{windows,linux}.zip` del release y comprueba su SHA-256. Dentro van los dos compiladores (uam, con los parches de este repo y de Ounce2NX-Boost), el traductor con .NET, una biblioteca zstd, este repo en lo que hace falta y las licencias. `empaquetar/` los arma.
+- Para compilarlo todo tú en Linux: `./preparar.sh` y luego `python3 rapidos.py --extraccion CARPETA --salida nuevo`. Pide `git meson ninja bison flex`, un compilador de C++, `mako` y el SDK de .NET 10.

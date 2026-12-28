@@ -5,27 +5,48 @@
 
 #include "o2n/util.h"
 
-uint32_t o2n_menu_rows(const O2nGameInfo *gi, uint8_t rows[O2N_MENU_ROWS])
+/* Adds the row of option's group, once. */
+static uint32_t row_add(const O2nGameInfo *gi, uint8_t rows[O2N_MENU_ROWS], uint32_t n,
+                        uint32_t option)
+{
+    const char *name = gi->option[option].name;
+    for (uint32_t r = 0; r < n; r++) {
+        if (o2n_option_same_group(gi->option[rows[r]].name, name)) {
+            return n;
+        }
+    }
+    for (uint32_t k = 0; k < gi->option_count && n < O2N_MENU_ROWS; k++) {
+        if (o2n_option_same_group(gi->option[k].name, name)) {
+            rows[n++] = (uint8_t)k;
+            break;
+        }
+    }
+    return n;
+}
+
+static void rows_sort(const O2nGameInfo *gi, uint8_t *rows, uint32_t from, uint32_t to);
+
+uint32_t o2n_menu_rows(const O2nGameInfo *gi, uint8_t rows[O2N_MENU_ROWS], uint32_t *live)
 {
     uint32_t n = 0;
     for (uint32_t q = 0; q < gi->quality_n; q++) {
         for (uint32_t i = 0; i < gi->quality[q].n; i++) {
-            const char *name = gi->option[gi->quality[q].opt[i]].name;
-            uint32_t r = 0;
-            while (r < n && !o2n_option_same_group(gi->option[rows[r]].name, name)) {
-                r++;
-            }
-            if (r < n || n >= O2N_MENU_ROWS) {
-                continue;
-            }
-            for (uint32_t k = 0; k < gi->option_count; k++) {
-                if (o2n_option_same_group(gi->option[k].name, name)) {
-                    rows[n++] = (uint8_t)k;
-                    break;
-                }
-            }
+            n = row_add(gi, rows, n, gi->quality[q].opt[i]);
         }
     }
+    /* Live options no quality chooses (frame generation). */
+    for (uint32_t i = 0; gi->quality_n && i < gi->live_n; i++) {
+        n = row_add(gi, rows, n, gi->live[i].opt - 1u);
+    }
+    const uint32_t mods = n;
+    if (live) {
+        *live = n;
+    }
+    for (uint32_t i = 0; i < gi->mod_n; i++) {
+        n = row_add(gi, rows, n, gi->mod[i].opt - 1u);
+    }
+    rows_sort(gi, rows, 0, mods);
+    rows_sort(gi, rows, mods, n);
     return n;
 }
 
@@ -90,7 +111,7 @@ int o2n_menu_step(O2nMenu *m, const O2nGameInfo *gi, O2nConfig *cfg, uint64_t bu
                   uint64_t now_ms)
 {
     uint8_t rows[O2N_MENU_ROWS];
-    const uint32_t n = o2n_menu_rows(gi, rows) + 1u;
+    const uint32_t n = o2n_menu_rows(gi, rows, NULL) + 1u;
     const uint64_t both = O2N_MENU_PLUS | O2N_MENU_MINUS;
     const bool combo = (buttons & both) == both, edge = combo && !m->combo;
     uint64_t press = buttons & ~m->last;
@@ -145,75 +166,249 @@ int o2n_menu_step(O2nMenu *m, const O2nGameInfo *gi, O2nConfig *cfg, uint64_t bu
     return o2n_menu_set_quality(gi, cfg, (uint32_t)to) ? O2N_MENU_CHANGED : O2N_MENU_NOTHING;
 }
 
+/* 547x308 with half the pixels worked out (as many as 420x308 take, about),
+   547x308, 640x360, 704x396, 768x432, 896x504 and all of 1024x576, and their pixels in thousands. */
+static const struct {
+    uint32_t bits, kpx;
+} k_auto[O2N_AUTO_STEPS] = {{0x3f0888cfu, 129}, {0x3f0888cfu, 168}, {0x3f200000u, 230}, {0x3f300000u, 279}, {0x3f400000u, 332}, {0x3f600000u, 452}, {0x3f800000u, 590}};
+#define AUTO_TOP_LOW0 5u /* steps without a.low */
+
+#define AUTO_LAG 12u         /* a frame's time is known some frames after its present */
+#define AUTO_LOOK 90u        /* frames looked at before a step up */
+#define AUTO_OVER_US 31500u  /* a frame that takes this long misses 30 a second */
+#define AUTO_FIT_US 28500u   /* what the next step may be expected to take */
+#define AUTO_RISE_US 26500u  /* the same with a.low, for a steady 30 */
+#define AUTO_FAR_US 38000u   /* with a.low: this long, and to the lowest step at once */
+#define AUTO_WAIT_MIN 90u
+#define AUTO_WAIT_MAX 1800u
+
+uint32_t o2n_auto_res(O2nAutoRes *a, uint32_t gpu_us)
+{
+    if (!a->wait) {
+        a->wait = AUTO_WAIT_MIN;
+    }
+    a->since += a->since < UINT32_MAX;
+    if (a->skip) {
+        a->skip--;
+        return k_auto[a->step].bits;
+    }
+    /* A load's single long frame says nothing of the scene. */
+    a->sum_us += gpu_us < 100000u ? gpu_us : 100000u;
+    a->n++;
+    a->over = gpu_us > AUTO_OVER_US ? a->over + 1u : 0;
+    uint32_t to = a->step;
+    const bool far = a->low && a->over >= 3 && gpu_us > AUTO_FAR_US;
+    if ((a->over >= 6 || far) && a->step > a->low) {
+        to = far ? a->low : a->step - 1u;
+        /* A step up that did not last: longer until the next try. */
+        a->wait = a->since < 600u ? a->wait * 2u : AUTO_WAIT_MIN;
+        a->wait = a->wait < AUTO_WAIT_MAX ? a->wait : AUTO_WAIT_MAX;
+    } else if (a->n >= AUTO_LOOK) {
+        const uint32_t avg = a->sum_us / a->n;
+        /* Half of a frame's time goes with its pixels. */
+        if (a->step + 1u < (a->low ? O2N_AUTO_STEPS : AUTO_TOP_LOW0) && a->since >= a->wait &&
+            avg / 2u + (uint32_t)((uint64_t)avg * k_auto[a->step + 1u].kpx / k_auto[a->step].kpx / 2u) <
+                (a->low ? AUTO_RISE_US : AUTO_FIT_US)) {
+            to++;
+            a->since = 0;
+        }
+        a->n = a->sum_us = 0;
+    }
+    if (to != a->step) {
+        a->step = to;
+        a->skip = AUTO_LAG;
+        a->n = a->sum_us = a->over = 0;
+    }
+    return k_auto[a->step].bits;
+}
+
+#define WHOLE_FIT_US 17500u /* all the pixels may take up to twice this */
+#define WHOLE_OVER_US 30000u
+
+bool o2n_whole_fits(O2nWholeFit *w, uint32_t gpu_us)
+{
+    if (!w->wait) {
+        w->wait = AUTO_LOOK / 2u;
+    }
+    w->since += w->since < UINT32_MAX;
+    if (w->skip) {
+        w->skip--;
+        return w->whole;
+    }
+    bool to = w->whole;
+    if (w->whole) {
+        w->over = gpu_us > WHOLE_OVER_US ? w->over + 1u : 0;
+        if (w->over >= 3u) {
+            to = false;
+            w->wait = w->since < 600u ? w->wait * 2u : AUTO_LOOK / 2u;
+            w->wait = w->wait < AUTO_WAIT_MAX ? w->wait : AUTO_WAIT_MAX;
+        }
+    } else {
+        w->sum_us += gpu_us < 100000u ? gpu_us : 100000u;
+        if (++w->n >= AUTO_LOOK / 3u) {
+            to = w->sum_us / w->n < WHOLE_FIT_US && w->since >= w->wait;
+            w->n = w->sum_us = 0;
+        }
+    }
+    if (to != w->whole) {
+        w->whole = to;
+        w->skip = AUTO_LAG;
+        w->n = w->sum_us = w->over = w->since = 0;
+    }
+    return w->whole;
+}
+
+static bool scale_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t value)
+{
+    for (uint32_t i = 0; i < gi->live_n; i++) {
+        if (gi->live[i].off == O2N_LIVE_SCALE && gi->live[i].value == value) {
+            return !cfg || o2n_option_on(gi, cfg, gi->live[i].opt - 1u, NULL);
+        }
+    }
+    return false;
+}
+
+bool o2n_menu_auto(const O2nGameInfo *gi, const O2nConfig *cfg)
+{
+    return scale_on(gi, cfg, O2N_LIVE_AUTO) || o2n_menu_rise(gi, cfg) != 0;
+}
+
+uint32_t o2n_menu_rise(const O2nGameInfo *gi, const O2nConfig *cfg)
+{
+    return scale_on(gi, cfg, O2N_LIVE_RISE_640) ? 2u : scale_on(gi, cfg, O2N_LIVE_RISE) ? 1u : 0;
+}
+
+bool o2n_menu_half(const O2nGameInfo *gi, const O2nConfig *cfg)
+{
+    return scale_on(gi, cfg, O2N_LIVE_HALF);
+}
+
+bool o2n_menu_half_full(const O2nGameInfo *gi, const O2nConfig *cfg)
+{
+    return scale_on(gi, cfg, O2N_LIVE_HALF_FULL);
+}
+
+bool o2n_menu_may_half(const O2nGameInfo *gi)
+{
+    return scale_on(gi, NULL, O2N_LIVE_AUTO) || scale_on(gi, NULL, O2N_LIVE_HALF) ||
+           scale_on(gi, NULL, O2N_LIVE_HALF_FULL);
+}
+
 void o2n_menu_words(const O2nGameInfo *gi, const O2nConfig *cfg, volatile uint32_t *page)
 {
     for (uint32_t i = 0; i < gi->live_n; i++) {
         if (o2n_option_on(gi, cfg, gi->live[i].opt - 1u, NULL)) {
+            if (gi->live[i].off == O2N_LIVE_SCALE &&
+                (gi->live[i].value == O2N_LIVE_AUTO || gi->live[i].value == O2N_LIVE_RISE ||
+                 gi->live[i].value == O2N_LIVE_RISE_640)) {
+                /* Never the mark itself: the game would draw nothing. */
+                const uint32_t now = page[O2N_LIVE_SCALE / 4u];
+                if (now < k_auto[0].bits || now > k_auto[O2N_AUTO_STEPS - 1u].bits) {
+                    __atomic_store_n(&page[O2N_LIVE_SCALE / 4u], k_auto[0].bits, __ATOMIC_RELEASE);
+                }
+                continue;
+            }
+            if (gi->live[i].off == O2N_LIVE_SCALE && gi->live[i].value == O2N_LIVE_HALF) {
+                __atomic_store_n(&page[O2N_LIVE_SCALE / 4u], k_auto[0].bits, __ATOMIC_RELEASE);
+                continue;
+            }
+            if (gi->live[i].off == O2N_LIVE_SCALE && gi->live[i].value == O2N_LIVE_HALF_FULL) {
+                __atomic_store_n(&page[O2N_LIVE_SCALE / 4u], 0x3f800000u, __ATOMIC_RELEASE);
+                continue;
+            }
             __atomic_store_n(&page[gi->live[i].off / 4u], gi->live[i].value, __ATOMIC_RELEASE);
         }
     }
 }
 
-/* s from UTF-8 (Spanish letters) to code page 437, at most cap - 1 bytes. */
-static void to_437(char *out, size_t cap, const char *s, size_t len)
+static bool smooth_on(const O2nGameInfo *gi, const O2nConfig *cfg)
 {
-    static const struct {
-        uint8_t u, c;
-    } k[] = {{0xA1, 0xA0}, {0xA9, 0x82}, {0xAD, 0xA1}, {0xB3, 0xA2}, {0xBA, 0xA3},
-             {0xB1, 0xA4}, {0x91, 0xA5}, {0x89, 0x90}, {0x81, 'A'}, {0x8D, 'I'}, {0x93, 'O'}, {0x9A, 'U'}};
-    size_t n = 0;
-    for (size_t i = 0; i < len && n + 1 < cap; i++) {
-        uint8_t c = (uint8_t)s[i];
-        if (c == 0xC3 && i + 1 < len) {
-            c = '?';
-            for (uint32_t j = 0; j < sizeof(k) / sizeof(k[0]); j++) {
-                if (k[j].u == (uint8_t)s[i + 1]) {
-                    c = k[j].c;
-                }
-            }
-            i++;
+    for (uint32_t i = 0; i < gi->live_n; i++) {
+        if (gi->live[i].off == O2N_LIVE_SMOOTH && gi->live[i].value &&
+            o2n_option_on(gi, cfg, gi->live[i].opt - 1u, NULL)) {
+            return true;
         }
-        out[n++] = (char)c;
     }
-    out[n] = 0;
+    return false;
 }
 
-/* " <name>      < <value> >", filled with spaces. */
-static void row_text(char out[O2N_MENU_COLS + 1], const char *name, size_t name_len,
-                     const char *value, bool less, bool more)
+static bool in_group(const char *option, const char *group)
 {
-    char a[20], b[18];
-    to_437(a, sizeof(a), name, name_len);
-    to_437(b, sizeof(b), value, strlen(value));
-    memset(out, ' ', O2N_MENU_COLS);
-    out[O2N_MENU_COLS] = 0;
-    memcpy(out + 1, a, strlen(a));
-    if (less) {
-        out[19] = '<';
+    const size_t n = strlen(group);
+    return strncmp(option, group, n) == 0 && option[n] == ':';
+}
+
+/* The part that names option's group, and its place there; false: none. */
+static bool part_of(const O2nGameInfo *gi, const char *option, uint32_t *part, uint32_t *at)
+{
+    for (uint32_t p = 0; p < gi->menu_part_n; p++) {
+        for (uint32_t i = 0; i < gi->menu_part[p].n; i++) {
+            if (in_group(option, gi->menu_part[p].group[i])) {
+                *part = p;
+                *at = i;
+                return true;
+            }
+        }
     }
-    memcpy(out + 20, b, strlen(b));
-    if (more) {
-        out[37] = '>';
+    return false;
+}
+
+/* rows[from..to) in the parts' order; the ones no part names stay behind. */
+static void rows_sort(const O2nGameInfo *gi, uint8_t *rows, uint32_t from, uint32_t to)
+{
+    uint32_t key[O2N_MENU_ROWS] = {0};
+    for (uint32_t r = from; r < to; r++) {
+        uint32_t p = O2N_MENU_PART_MAX, i = r;
+        part_of(gi, gi->option[rows[r]].name, &p, &i);
+        const uint32_t k = p * 256u + i;
+        const uint8_t row = rows[r];
+        uint32_t j = r;
+        for (; j > from && key[j - 1u] > k; j--) {
+            key[j] = key[j - 1u];
+            rows[j] = rows[j - 1u];
+        }
+        key[j] = k;
+        rows[j] = row;
     }
 }
 
-uint32_t o2n_menu_text(const O2nMenu *m, const O2nGameInfo *gi, const O2nConfig *cfg,
-                       uint32_t fps10, char out[O2N_MENU_LINES][O2N_MENU_COLS + 1], uint32_t *sel)
+static O2nMenuItem *item_add(O2nMenuView *v, const char *name, size_t len, const char *value)
+{
+    static O2nMenuItem none;
+    O2nMenuItem *t = v->n < O2N_MENU_ITEMS ? &v->item[v->n++] : &none;
+    memset(t, 0, sizeof(*t));
+    memcpy(t->name, name, len < sizeof(t->name) ? len : sizeof(t->name) - 1u);
+    o2n_strlcpy(t->value, value, sizeof(t->value));
+    return t;
+}
+
+void o2n_menu_view(const O2nMenu *m, const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t fps10,
+                   uint32_t shown10, O2nMenuView *v)
 {
     uint8_t rows[O2N_MENU_ROWS];
-    const uint32_t n = o2n_menu_rows(gi, rows);
-    uint32_t l = 0;
-    char t[24];
-    o2n_snprintf(t, sizeof(t), "%u.%u FPS", fps10 / 10u, fps10 % 10u);
-    row_text(out[l++], "GRÁFICOS", strlen("GRÁFICOS"), t, false, false);
-    row_text(out[l++], "", 0, "", false, false);
-    *sel = l + m->sel + (m->sel ? 1u : 0u);
+    uint32_t live = 0, part = UINT32_MAX;
+    const uint32_t n = o2n_menu_rows(gi, rows, &live);
+    v->n = v->sel = 0;
+    v->dock = m->dock;
+    if (shown10) { /* frame generation: what the display got while the menu was shut */
+        o2n_snprintf(v->fps, sizeof(v->fps), "%u reales / %u FPS", (fps10 + 5u) / 10u,
+                     (shown10 + 5u) / 10u);
+    } else {
+        o2n_snprintf(v->fps, sizeof(v->fps), "%u,%u FPS", fps10 / 10u, fps10 % 10u);
+    }
     const int q = o2n_menu_quality(gi, cfg);
-    row_text(out[l++], "Calidad", 7, q < 0 ? "Personal" : gi->quality[q].name, q != 0,
-             q + 1 < (int)gi->quality_n);
-    row_text(out[l++], "", 0, "", false, false);
+    O2nMenuItem *t = item_add(v, "Calidad", 7, q < 0 ? "Personal" : gi->quality[q].name);
+    t->less = q != 0;
+    t->more = q + 1 < (int)gi->quality_n;
     for (uint32_t r = 0; r < n; r++) {
-        const char *value = "?", *label = gi->option[rows[r]].label;
+        uint32_t p = O2N_MENU_PART_MAX, at = 0;
+        const char *label = gi->option[rows[r]].label, *value = "?";
+        part_of(gi, gi->option[rows[r]].name, &p, &at);
+        if (p != part && p < gi->menu_part_n) {
+            const char *title = gi->menu_part[p].title;
+            item_add(v, title, strlen(title), r >= live ? "al reabrir el juego" : "")->head = true;
+        }
+        part = p;
         bool less = false, more = false, on = false;
         for (uint32_t k = 0; k < gi->option_count; k++) {
             if (!o2n_option_same_group(gi->option[k].name, gi->option[rows[r]].name)) {
@@ -230,19 +425,33 @@ uint32_t o2n_menu_text(const O2nMenu *m, const O2nGameInfo *gi, const O2nConfig 
             }
         }
         const char *c = strstr(label, ": ");
-        row_text(out[l++], label, c ? (size_t)(c - label) : strlen(label), value, less, more);
+        if (m->sel == r + 1u) {
+            v->sel = v->n;
+        }
+        t = item_add(v, label, c ? (size_t)(c - label) : strlen(label), value);
+        t->less = less;
+        t->more = more;
+        /* The limit of a made picture's rate says nothing while none is made. */
+        for (uint32_t i = 0; i < gi->live_n; i++) {
+            if (gi->live[i].off == O2N_LIVE_SMOOTH_CAP &&
+                o2n_option_same_group(gi->option[gi->live[i].opt - 1u].name, gi->option[rows[r]].name)) {
+                t->dim = !smooth_on(gi, cfg);
+            }
+        }
     }
-    row_text(out[l++], "B: cerrar", 9, "", false, false);
-    return l;
 }
 
-size_t o2n_menu_save_text(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz)
+enum { SAVE_LIVE = 1, SAVE_MODS = 2 };
+
+static size_t save_rows(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz,
+                        int what)
 {
     uint8_t rows[O2N_MENU_ROWS];
-    const uint32_t n = o2n_menu_rows(gi, rows);
+    uint32_t live = 0;
+    const uint32_t n = o2n_menu_rows(gi, rows, &live);
     size_t w = 0;
     out[0] = 0;
-    for (uint32_t r = 0; r < n; r++) {
+    for (uint32_t r = what & SAVE_LIVE ? 0 : live; r < (what & SAVE_MODS ? n : live); r++) {
         for (uint32_t k = 0; k < gi->option_count; k++) {
             const size_t len = strlen(gi->option[k].name);
             if (o2n_option_same_group(gi->option[k].name, gi->option[rows[r]].name) &&
@@ -257,10 +466,27 @@ size_t o2n_menu_save_text(const O2nGameInfo *gi, const O2nConfig *cfg, char *out
     return w;
 }
 
-bool o2n_menu_load_text(const O2nGameInfo *gi, O2nConfig *cfg, const char *text)
+size_t o2n_menu_save_text(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz)
+{
+    return save_rows(gi, cfg, out, outsz, SAVE_LIVE | SAVE_MODS);
+}
+
+size_t o2n_menu_save_live(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz)
+{
+    return save_rows(gi, cfg, out, outsz, SAVE_LIVE);
+}
+
+size_t o2n_menu_save_mods(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz)
+{
+    return save_rows(gi, cfg, out, outsz, SAVE_MODS);
+}
+
+static bool load_rows(const O2nGameInfo *gi, O2nConfig *cfg, const char *text, bool mods)
 {
     uint8_t rows[O2N_MENU_ROWS];
-    const uint32_t n = o2n_menu_rows(gi, rows);
+    uint32_t n = 0;
+    const uint32_t all = o2n_menu_rows(gi, rows, &n);
+    n = mods ? all : n;
     bool any = false;
     while (*text) {
         const size_t len = strcspn(text, "\r\n");
@@ -278,4 +504,14 @@ bool o2n_menu_load_text(const O2nGameInfo *gi, O2nConfig *cfg, const char *text)
         text += strspn(text, "\r\n");
     }
     return any;
+}
+
+bool o2n_menu_load_text(const O2nGameInfo *gi, O2nConfig *cfg, const char *text)
+{
+    return load_rows(gi, cfg, text, true);
+}
+
+bool o2n_menu_load_live(const O2nGameInfo *gi, O2nConfig *cfg, const char *text)
+{
+    return load_rows(gi, cfg, text, false);
 }

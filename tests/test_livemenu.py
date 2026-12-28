@@ -16,11 +16,11 @@ class LiveMenu(unittest.TestCase):
             ini=Path(directory)/'game.ini'
             lines=(ROOT/'games/oot-test/patches/98-live-menu.ini').read_text().splitlines()
             ini.write_text('title_id = 0100000000000001\n'+'\n'.join(lines)+'\n')
-            sources=['livemenu','config','modeplan','settings_model','util','pgate','upscale','bisect','patch','peek','log']
+            sources=['livemenu','menuart','config','modeplan','settings_model','util','pgate','upscale','bisect','patch','peek','log']
             subprocess.run(['cc','-O1','-g','-Wall','-Wextra','-fsanitize=address,undefined',
                             '-fno-omit-frame-pointer','-I',str(ROOT/'include'),str(ROOT/'tests/livemenu.c')]+
                            [str(ROOT/'src/common'/(s+'.c')) for s in sources]+['-o',str(binary)],check=True)
-            result=subprocess.run([str(binary),str(ini)],capture_output=True,text=True,errors='replace')
+            result=subprocess.run([str(binary),str(ini),str(ROOT/'src/runtime/art/menuart.bin'),str(Path(directory)/'menu.rgba')],capture_output=True,text=True,errors='replace')
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertIn('livemenu passed',result.stdout)
 

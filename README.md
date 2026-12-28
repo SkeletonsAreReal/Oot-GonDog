@@ -17,12 +17,18 @@ Un juego hecho para una consola con unas 4 veces más gráficos y el triple de R
 
 ## Cómo va
 
-| En nuestra consola | FPS de media |
-|---|---|
-| Con overclock (CPU 1785, GPU 614 MHz) | **28,8** |
-| Sin overclock | unos **20** |
+La versión actual es la **130**. En nuestra consola, jugando:
 
-Medido jugando, con calidad **Rendimiento**, las texturas comprimidas y los [shaders rápidos](gondog/sthifen/shaders-rapidos/LEEME.md) que generas tú. Sin ellos puede ir bastante más lento, y al cargar zonas siempre baja. La versión actual es la **100**.
+| Dónde | FPS |
+|---|---|
+| En la mano, calidad **Rendimiento** | **27 a 28** |
+| En el dock, calidad **Dock** | **27 a 30** en zonas normales |
+| En el dock, calidad **Extremo** | 16 a 19 |
+
+Medido con las texturas comprimidas y con **shaders de prueba más nuevos que los que genera el programa público**, así que a ti puede irte algo más lento. Sin [shaders rápidos](#shaders-rápidos-un-comando) puede ir bastante más lento, y al cargar zonas siempre baja.
+
+> [!WARNING]
+> **La 130 sube los relojes sola mientras juegas:** CPU a 1785 MHz, y GPU a 614 en la mano o 921 en el dock. Gasta más batería y calienta más. Para quitarlo, borra las líneas `cpu_mhz`, `gpu_mhz` y `gpu_mhz_docked` de `game.ini`.
 
 ## Calidad gráfica: pulsa + y − a la vez
 
@@ -35,27 +41,28 @@ Medido jugando, con calidad **Rendimiento**, las texturas comprimidas y los [sha
 
 | Calidad | Resolución | Objetos y árboles | Plantas | Sombra de hojas |
 |---|---|---|---|---|
-| **Rendimiento** (empieza aquí) | 546×307 | Cerca | Pocas | No |
+| **Rendimiento** (empieza aquí) | 546×307 o más | Cerca | Pocas | No |
 | **Medio** | 640×360 | Media | Medias | No |
-| **Calidad** | 768×432 | Lejos | Muchas | Sí |
+| **Calidad** | Automática | Lejos | Muchas | Sí |
+| **Dock** (para la tele) | 640×360 o más | Media | Medias | No |
 | **Extremo** (el más pesado) | 1024×576 | Máxima | Todas | Sí |
 
+- **El dock y la mano guardan cada uno su calidad.** La primera vez, ponla en el dock, abre el menú y elige **Dock**.
 - **El juego no se pausa** con el menú abierto. Link se queda quieto, pero los enemigos no.
-- Sube de una en una y mira los FPS arriba del menú. Extremo bajó a 19 FPS en una zona, con overclock.
+- Sube de una en una y mira los FPS arriba del menú. Extremo dio 16 a 19 FPS en el dock.
 - **¿Se cierra o ya no abre después de subir la calidad?** Borra `menu.txt` de `switch/ounce2nx/games/oot-test/` y vuelve a Rendimiento.
 
-## Shaders rápidos: para que te vaya igual que a nosotros
+## Shaders rápidos: un comando
 
-**Es lo que más FPS da, y no viene en la descarga:** los shaders salen de tu copia del juego, así que los generas tú. Hace falta una PC con Linux y la carpeta de extracción que quedó al hacer tu `shaders.pack`.
+**Es lo que más FPS da, y no viene en la descarga:** los shaders salen de tu copia del juego, así que los haces tú en una PC con **Windows o Linux de 64 bits**. Solo hace falta [Python 3.10 o más nuevo](https://www.python.org/downloads/).
 
-```sh
-git clone --depth 1 https://github.com/sthifen/Oot-GonDog
-cd Oot-GonDog/gondog/sthifen/shaders-rapidos
-./preparar.sh
-python3 rapidos.py --extraccion CARPETA_DE_LA_EXTRACCION --salida nuevo
-```
+1. Baja [`hacer_shaders.py`](../../releases/latest/download/hacer_shaders.py).
+2. Apaga la Switch y mete su tarjeta en la PC.
+3. Abre una terminal donde lo bajaste y escribe `python hacer_shaders.py` (en Linux, `python3`).
 
-Tarda unos 7 minutos en un PC de 12 hilos. Copia `nuevo/shaders.fix.pack` a `switch/ounce2nx/games/oot-test/`, y **guarda antes el que tenías**. Con la misma copia del juego sale un archivo idéntico al que usamos nosotros. [Requisitos y detalles](gondog/sthifen/shaders-rapidos/LEEME.md).
+Busca el juego en la tarjeta, baja las herramientas (unos 40 MB) y hace los shaders: de 10 a 15 minutos en un PC de 12 hilos. Al final pregunta si los copia, y guarda los que tenías. [Detalles y problemas](gondog/sthifen/shaders-rapidos/LEEME.md).
+
+**Si ya los hiciste para la 100, hazlos otra vez:** el arreglo de la Caverna de los Dodongos va en los shaders.
 
 ## GonDog, la app
 
@@ -77,7 +84,7 @@ Paso a paso, con animaciones: **[sthifen.github.io/Oot-GonDog](https://sthifen.g
 1. Ten el juego funcionando con [Ounce2NX para Zelda](OUNCE2NX.md) y tu propia copia.
 2. Baja `gondog.nro` de la [última versión](../../releases/latest) y ponlo en `switch/gondog/` de la SD.
 3. Ábrelo desde el menú homebrew, con Zelda cerrado, y en **Versiones** instala la recomendada.
-4. **No te saltes este:** genera los [shaders rápidos](#shaders-rápidos-para-que-te-vaya-igual-que-a-nosotros) en una PC con Linux. Son lo que más FPS da.
+4. **No te saltes este:** genera los [shaders rápidos](#shaders-rápidos-un-comando) en tu PC, con un comando. Son lo que más FPS da.
 5. Ya dentro del juego, pulsa **+ y − a la vez** para [elegir la calidad](#calidad-gráfica-pulsa--y--a-la-vez).
 
 Antes de comprimir texturas, guarda una copia de `romfs.o2n-image`: no se puede deshacer desde la app.
@@ -99,7 +106,7 @@ Antes de comprimir texturas, guarda una copia de `romfs.o2n-image`: no se puede 
 | 🎞️ | **Cuadros generados** | Crea una imagen intermedia entre dos reales | Su costo bajó de 8,6 a 4,4 ms. Apagado desde la 100: sin él queda más GPU para el juego | sthifen |
 | ⏱️ | **Velocidad real** | El juego avanza según el tiempo que pasó, hasta 30 FPS | Emulado en PC: con 37 ms por cuadro da 27 FPS a velocidad normal | sthifen |
 | 🔁 | **Menos órdenes repetidas** | No vuelve a enviar a la GPU lo que ya tiene puesto | 4000 → 1700 llamadas por cuadro | Ounce2NX |
-| 🎚️ | **Menú + y −** | Cambia resolución, distancia y plantas con el juego abierto | 4 calidades; Rendimiento es la de la tabla de arriba | sthifen |
+| 🎚️ | **Menú + y −** | Cambia resolución, distancia y plantas con el juego abierto | 5 calidades; Rendimiento es la de la tabla de arriba | sthifen |
 | 🧺 | **Mallas en lotes** | Agrupa mallas pequeñas en un solo envío | Sin medir por separado | WhiteCoreWebUI, sthifen |
 
 Las medidas salen de pruebas distintas, así que no se suman. Lo que se probó, lo que sirvió y lo que no está en la [historia completa](gondog/sthifen/historial/HISTORIA.md).

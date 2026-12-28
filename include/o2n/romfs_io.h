@@ -161,6 +161,9 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide);
    it is there; each range is checked against the file's size and original
    bytes and left out with a log line when they differ. */
 void o2n_romfs_overlay_start(const char *path);
+/* The files of dir/mods/<packs[i]>.pack in place of the image's (o2n/romfs.h
+   O2N_MODF_MAGIC), after the overlay and before the game starts. */
+void o2n_romfs_mods_start(const char *dir, const char *const *packs, uint32_t npacks);
 /* After those: serves the DLC in game_dir's dlc folder (o2n/dlc.h), each
    as an image of its own whose files are opened when first read, and
    hands the set to ipc.c (o2n_ipc_set_dlc). Logs each DLC served or

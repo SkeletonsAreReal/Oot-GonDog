@@ -170,6 +170,13 @@ typedef struct {
 } Up;
 
 static Up g_up;
+/* The one-pass upscaler's sharpening (o2n_up_set_strength). */
+static float g_up_sharp = O2N_UP_SHARP_STRENGTH;
+
+void o2n_up_set_strength(float s)
+{
+    g_up_sharp = s;
+}
 
 static uint32_t up_align(uint32_t v, uint32_t a)
 {
@@ -357,7 +364,7 @@ static void up_record(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop
     if (g_up.mode != O2N_UP_FSR1) {
         /* O2N_UP_NONE (with FXAA): the same pass without
            sharpening, which leaves its centre tap, bilinear. */
-        float k = g_up.mode == O2N_UP_SHARP ? O2N_UP_SHARP_STRENGTH : 0.0f;
+        float k = g_up.mode == O2N_UP_SHARP ? g_up_sharp : 0.0f;
         o2n_up_uniforms(&u, crop, tex_w, tex_h, dst, target_h, g_up.flip_frag, k);
         up_pass(s, 0, up_fs(SH_SHARP), 0, ~0u, target, target_h, dst, &u);
         return;
@@ -756,7 +763,9 @@ static bool up_setup(uint32_t mode, bool fxaa)
     memset(dkMemBlockGetCpuAddr(g_up.data), 0, UP_DATA_SIZE);
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, dev);
-    qm.flags = DkQueueFlags_Graphics | DkQueueFlags_MediumPrio | DkQueueFlags_DisableZcull;
+    /* Ahead of the game's next frame, as frame generation's: a picture that is
+       due waits for this. */
+    qm.flags = DkQueueFlags_Graphics | DkQueueFlags_HighPrio | DkQueueFlags_DisableZcull;
     g_up.q = dkQueueCreate(&qm);
     DkCmdBufMaker cbm;
     dkCmdBufMakerDefaults(&cbm, dev);
@@ -772,7 +781,11 @@ static bool up_setup(uint32_t mode, bool fxaa)
     dkDepthStencilStateDefaults(&g_up.ds);
     g_up.ds.depthTestEnable = false;
     g_up.ds.depthWriteEnable = false;
-    return up_selftest();
+    const float sharp = g_up_sharp;
+    g_up_sharp = O2N_UP_SHARP_STRENGTH;
+    const bool ok = up_selftest();
+    g_up_sharp = sharp;
+    return ok;
 }
 
 /* FSR 1's intermediate, the swapchain images' size (a crop is never

@@ -10,7 +10,11 @@
 // took, so at an interval of 3 refreshes a frame of 35 ms is held to 50, and an interval of 2 alone
 // would play a frame of 50 ms in slow motion. Here the interval is at most 2, and the rate the game
 // moves by is the one it had: 1 / the length of the frame before (its own measure, in ticks, at
-// +0x100 of the system object), from 20 to 30 (60 at an interval of 1), half way there each frame.
+// +0x100 of the system object), from 15 to 30 (60 at an interval of 1), half way there each frame.
+// Until prueba108 the least was 20: a frame of 60 ms then moved the game by 50, slow motion at 83 %.
+// The game's step is 60 / the rate (main+0x6e6cc4) and goes to its clock whole (main+0x3b4e300 keeps
+// it, its inverse and the rate); nothing on the way holds it to 3. fps:measured20 is the old least.
+// The rate used is left in the data page at 0xf10: the runtime logs the game's speed from it.
 // The swap interval is still set from the real interval. x21 to x23 are saved by the function.
 // The rate it moved by last is read into w23 where the test was (ldr w23, [x0, #0x58]), before the
 // function writes over it; its list of callbacks may change x23, and then there is no half way.
@@ -18,14 +22,22 @@
 //! option = fps:game off Frame rate: Game's choice
 //! option = fps:adaptive off Frame rate: Adaptive 20/30/60
 //! option = fps:measured on Frame rate: Up to 30, by the real time
+//! option = fps:measured20 off Frame rate: Up to 30, slow motion below 20
 //! note = fps:adaptive The game picks 60, 30 or 20 fps from its frame times
-//! note = fps:measured Any rate from 20 to 30 fps, and the game moves by the time that passed
+//! note = fps:measured Any rate from 15 to 30 fps, and the game moves by the time that passed
 //! patch = @fps:adaptive main+0x3b4ef90 0x37000728 0xd503201f frame interval follows the frame times
 //! patch = @fps:measured main+0x3b4ef90 0x37000728 0xb9405817 frame interval follows the frame times
 //! patch = @fps:measured main+0x3b4f074 0xaa1403e0 b:{measured} the game moves by the time a frame took
+//! patch = @fps:measured20 main+0x3b4ef90 0x37000728 0xb9405817 frame interval follows the frame times
+//! patch = @fps:measured20 main+0x3b4f074 0xaa1403e0 b:{measured20} the game moves by the time a frame took
     .text
     .p2align 4
+measured20:
+    mov     w8, #20
+    b       4f
 measured:
+    mov     w8, #15
+4:  str     w8, [sp, #28]           // the least rate; the function is done with its locals
     ldr     w8, [x20, #0x48]        // the interval
     cbz     w8, 1f
     cmp     w8, #2
@@ -43,25 +55,30 @@ measured:
     bl      main_346c5c0
     ldr     w21, [x20, #0x58]       // the most: the rate of the interval
     ldr     x22, [x19, #0x100]      // ticks of the frame before
-    cmp     w21, #20
+    ldr     w9, [sp, #28]
+    cmp     w21, w9
     b.le    2f
     cmp     x22, #1
     b.lt    2f
     bl      main_e3a5c0             // ticks a second
     add     x8, x0, x22, lsr #1
     udiv    x8, x8, x22             // the rate measured
-    mov     w9, #20
+    ldr     w9, [sp, #28]
     cmp     x8, x9
     csel    x8, x8, x9, hi
     cmp     x8, x21
     csel    x8, x8, x21, lo
-    sub     w9, w23, #20
-    sub     w10, w21, #20
-    cmp     w9, w10                 // unsigned: the last rate from 20 to the most
+    ldr     w10, [sp, #28]
+    sub     w9, w23, w10
+    sub     w10, w21, w10
+    cmp     w9, w10                 // unsigned: the last rate from the least to the most
     b.hi    3f
     cmp     w8, w23
     add     w8, w8, w23
     cinc    w8, w8, hi              // rounded towards the measure
     lsr     w8, w8, #1
 3:  str     w8, [x20, #0x58]
-2:  b       main_3b4f08c
+2:  ldr     w8, [x20, #0x58]
+    .word   0x0da7a009              // adrp x9, the data page (o2n/patch.h)
+    str     w8, [x9, #0xf10]
+    b       main_3b4f08c

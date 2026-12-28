@@ -189,6 +189,24 @@ typedef struct {
     uint64_t file_size, offset, length, data, check;
 } O2nRovlEntry;
 
+/* A mod's pack (mods/<name>.pack in the game's folder): whole files that
+   replace the RomFS image's, of any size.
+     0x00  magic "O2NMODF1"
+     0x08  u32 count, u32 entry size (O2N_MODF_ENTRY)
+     0x10  count entries:
+           +0x000 path relative to the romfs folder, NUL-terminated
+           +0x100 u64 size
+           +0x108 u64 offset of the bytes in the pack
+           +0x110 u64 the size of the file it replaces (0: any)
+           +0x118 u64 FNV-1a 64 of that file's first min(size, O2N_ROVL_CHECK)
+                  bytes (when the size is given)
+   A pack that names a file the image has not, or was made over another
+   version of one, is left out whole. Of a file in two packs the first
+   counts (they carry the same size table). */
+#define O2N_MODF_MAGIC "O2NMODF1"
+#define O2N_MODF_ENTRY 0x120u
+#define O2N_MODF_FILES 1024u
+
 /* One range as the runtime serves it. */
 typedef struct {
     uint32_t entry; /* the file's O2nRomfsEntry index */

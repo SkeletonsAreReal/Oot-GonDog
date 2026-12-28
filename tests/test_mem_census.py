@@ -44,7 +44,7 @@ class MemCensus(unittest.TestCase):
         reap = body(self.dk, 'static void win_reap(void)\n{')
         self.assertIn('if (!g_pack_pools', reap)
         for word in ('!e->texrefs', '!e->pinned', '!e->share', '!e->stuck', 'WIN_IDLE',
-                     'h->gpu == NVN_SHADER_POOL_GPU(s)'):
+                     '(parts && !(g_pack_parts && h->parts))', 'WIN_IDLE_PARTS'):
             self.assertIn(word, reap)
         # Their memory is packed, not given back.
         for word in ('drop', 'unmap', 'punch'):
@@ -54,6 +54,11 @@ class MemCensus(unittest.TestCase):
         self.assertLess(make.index('e->dying = false;'), make.index('for (e = h->ranges;'))
         free = body(self.dk, 'static bool fine_free(uint32_t slot, NvnPoolHost *h, NvnRange *e)\n{')
         self.assertLess(free.index('win_unindex('), free.index('dkMemBlockDestroy('))
+        # A game thread takes an address without the service thread only from a pinned window.
+        nvn = (ROOT / 'src/runtime/nvn.c').read_text(encoding='utf-8')
+        for name in ('slot_range_addr', 'slot_data_addr'):
+            fast = body(nvn, 'static uint64_t %s(uint32_t slot, int64_t off, uint64_t size, bool standin)\n{' % name)
+            self.assertLess(fast.index('e->pinned'), fast.index('return e->gpu'))
         # The packer looks for a block being made after it marked the chunk.
         pack = (ROOT / 'src/runtime/pack.c').read_text(encoding='utf-8')
         commit = body(pack, 'bool o2n_pack_commit(uint64_t chunk, uint64_t hash)\n{')

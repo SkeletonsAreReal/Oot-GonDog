@@ -116,6 +116,8 @@ typedef enum {
     O2N_PACK_WHY_N
 } O2nPackWhy;
 O2nPackWhy o2n_pack_why(uint64_t chunk);
+/* memory_pack_keep: hot chunks are left longer each time (o2n_pack_hot_held). Boot. */
+void o2n_pack_set_hot_longer(bool on);
 /* Frees a prepared chunk's data that was not committed. */
 void o2n_pack_cancel(uint64_t chunk);
 /* memory_pack_burst (src/runtime/reclaim.c pack_burst): while on, a chunk is cold
@@ -161,6 +163,15 @@ void o2n_pack_card_hurry(bool on);
 #define O2N_PACK_READ_PAGE 1u
 #define O2N_PACK_READAHEAD_MAX 15u
 void o2n_pack_card_layout(uint32_t layout, uint32_t read, uint32_t ahead, bool warm);
+/* memory_pack_card_gather: before a range comes back (a GPU map, a file read
+   into it), the store pages of its chunks that lie next to each other on the
+   card come in single reads, while memory allows. Boot, before o2n_pack_init;
+   then the range (nothing with the switch off). */
+#define O2N_PACK_GATHER_PAGES 8u /* 512 KiB a read: the lock is held for it */
+void o2n_pack_set_card_gather(bool on);
+void o2n_pack_gather(uint64_t addr, uint64_t size);
+/* memory_pack_card_near (o2n/packpolicy.h O2nNear). Boot, before o2n_pack_init. */
+void o2n_pack_set_card_near(bool on);
 /* While it is on nothing is written ahead of need (memory_pack_card_below): a
    chunk that does not compress stays where it is, as it wins nothing in memory. */
 void o2n_pack_card_rest(bool on);

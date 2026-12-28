@@ -717,6 +717,9 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
         !__atomic_load_n(&h->vpend, __ATOMIC_ACQUIRE)) {
         return h->gpu + (uint64_t)off;
     }
+    /* Only a window an address was given in before (pinned, for good): one
+       that only had textures may be let go (nvn_dk.c win_reap), so the first
+       address in it goes by the service thread, which pins it. */
     /* A shader code pool's partial blocks (its data's, made by textures
        before the pool had its address) never go out here: the game names
        shaders by the addresses it is told, and those must stay made up
@@ -728,7 +731,8 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
     uint64_t w0 = (uint64_t)off >> NVN_RANGE_SHIFT;
     if (win && w0 < h->nwin) {
         NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
-        if (e && e->lo <= (uint64_t)off && (uint64_t)off + size <= e->hi) {
+        if (e && __atomic_load_n(&e->pinned, __ATOMIC_ACQUIRE) && e->lo <= (uint64_t)off &&
+            (uint64_t)off + size <= e->hi) {
             return e->gpu + ((uint64_t)off - e->lo);
         }
     }
@@ -759,7 +763,8 @@ static uint64_t slot_data_addr(uint32_t slot, int64_t off, uint64_t size, bool s
     uint64_t w0 = (uint64_t)off >> NVN_RANGE_SHIFT;
     if (win && w0 < h->nwin) {
         NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
-        if (e && e->lo <= (uint64_t)off && (uint64_t)off + size <= e->hi) {
+        if (e && __atomic_load_n(&e->pinned, __ATOMIC_ACQUIRE) && e->lo <= (uint64_t)off &&
+            (uint64_t)off + size <= e->hi) {
             return e->gpu + ((uint64_t)off - e->lo);
         }
     }
@@ -4706,6 +4711,13 @@ static uint32_t tex_cut(const NvnTex *t, const DkImageLayout *full, uint64_t *sk
     }
     bool compressed = f->image >= DkImageFormat_RGB_BC1 &&
                       f->image <= DkImageFormat_RGBA_ASTC_12x12_sRGB;
+    /* A mod's texture that is to keep its size: its chain stops one level
+       before 1x1. Every texture of the game's own with levels goes down to
+       1x1 (18945 of 18945 in Ocarina of Time). */
+    if (compressed && t->levels > 3 &&
+        (uint32_t)t->levels == 31u - (uint32_t)__builtin_clz(side)) {
+        return 0;
+    }
     bool depth = f->image >= DkImageFormat_S8 && f->image <= DkImageFormat_ZF32_X24S8;
     if (depth || (!t->has_layout && !compressed) ||
         (t->flags & (NVN_TEX_LINEAR | NVN_TEX_LINEAR_RENDER_TARGET | NVN_TEX_COMPRESSIBLE |

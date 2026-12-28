@@ -603,6 +603,46 @@ static inline uint64_t o2n_pstore_read_run(const O2nPackStore *s, uint64_t p, ui
     return lo;
 }
 
+/* memory_pack_card_gather: the chunks of a range about to come back lie in
+   store pages want[] (rising, no page twice), cnt[] chunks in each. The next
+   run worth one read from *i on: pages on the card only, one after the other
+   in the store and in the file, at most `most`, with at most one page nobody
+   wants between two that are, and two chunks or more in all. False at the
+   end of the list. A page wanted for one chunk alone is left: that chunk's
+   bytes are read by themselves. */
+static inline bool o2n_pstore_gather(const O2nPackStore *s, const uint32_t *want,
+                                     const uint8_t *cnt, uint32_t n, uint32_t *i, uint32_t most,
+                                     uint64_t *lo, uint32_t *pages, uint32_t *chunks)
+{
+    while (*i < n) {
+        const uint32_t a = *i;
+        uint32_t c = cnt[a], b = a;
+        if (s->mapped[want[a]] != O2N_PSTORE_CARD) {
+            (*i)++;
+            continue;
+        }
+        while (b + 1 < n && want[b + 1] - want[b] <= 2 && want[b + 1] - want[a] < most) {
+            bool on = true;
+            for (uint32_t p = want[b] + 1; p <= want[b + 1] && on; p++) {
+                on = s->mapped[p] == O2N_PSTORE_CARD &&
+                     o2n_pstore_off(s, p) == o2n_pstore_off(s, p - 1) + 1;
+            }
+            if (!on) {
+                break;
+            }
+            c += cnt[++b];
+        }
+        *i = b + 1;
+        if (c >= 2) {
+            *lo = want[a];
+            *pages = want[b] - want[a] + 1;
+            *chunks = c;
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Maps the n pages from lo on, all on the card only, to read them into: false
    if one could not be mapped (then none is). */
 static inline bool o2n_pstore_read_begin(O2nPackStore *s, uint64_t lo, uint32_t n)

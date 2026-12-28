@@ -84,6 +84,7 @@
 #include "benchfastgs_gsh_dksh.h"
 #include "benchfetchbuf_csh_dksh.h"
 #include "benchfetchrow_csh_dksh.h"
+#include "benchmesh_csh_dksh.h"
 #include "benchfat1_vsh_dksh.h"
 #include "benchfat8_fsh_dksh.h"
 #include "benchfat8_vsh_dksh.h"
@@ -787,6 +788,170 @@ static void fill(uint8_t *p)
                 gi[at + j] = corner[j];
                 own[at + j] = g[corner[j]];
             }
+        }
+    }
+}
+
+/* --- mesh workgroups -------------------------------------------------------------
+ *
+ * gpu_mesh_bench (docs/engine-switches.md): what limits the compute steps
+ * translated mesh shaders run as. One shader of 32 threads a workgroup, one
+ * kind of work at a time (benchmesh_csh.glsl), in 1 to 256 workgroups and
+ * with 32 to 128 registers told to the GPU: when 16 workgroups take as long
+ * as one, 16 run at once. Each line is a kind and a register count, with the
+ * microseconds of each workgroup count. Reads and writes go to MB_WORDS
+ * words, the writes past them. */
+
+#define MB_WORDS (1u << 20)
+#define MB_PARAMS 0x100u
+#define MB_CMD 0x40000u
+#define MB_TS 0x4000u
+
+void o2n_nvn_mesh_bench(DkDevice dev)
+{
+    static const uint32_t counts[] = {1, 2, 4, 8, 16, 32, 64, 256};
+    static const struct {
+        const char *name;
+        uint32_t mode, turns, step, regs;
+    } kinds[] = {
+        {"nothing", 0, 0, 0, 32},
+        {"nothing", 0, 0, 0, 128},
+        {"16 reads one after the other", 1, 16, 0, 32},
+        {"16 reads one after the other", 1, 16, 0, 64},
+        {"16 reads one after the other", 1, 16, 0, 128},
+        {"16 reads side by side", 2, 16, 1, 32},
+        {"16 reads 48 bytes apart", 2, 16, 12, 32},
+        {"16 reads 1 KiB apart", 2, 16, 256, 32},
+        {"16 writes side by side", 3, 16, 1, 32},
+        {"16 writes 100 bytes apart", 3, 16, 25, 32},
+        {"4000 sums and products", 4, 1000, 0, 32},
+        {"4000 sums and products", 4, 1000, 0, 128},
+    };
+    enum { KINDS = sizeof(kinds) / sizeof(kinds[0]), COUNTS = sizeof(counts) / sizeof(counts[0]) };
+    uint32_t h[4] = {0};
+    if (benchmesh_csh_dksh_size >= sizeof(h)) {
+        memcpy(h, benchmesh_csh_dksh, sizeof(h));
+    }
+    if (h[0] != 0x48534B44u || (uint64_t)h[2] + h[3] > benchmesh_csh_dksh_size || !h[3] || h[2] > 0x400u) {
+        O2N_ERR("gfx bench: the built-in mesh shader is not a DKSH module");
+        return;
+    }
+    DkMemBlock code = NULL, data = NULL, mem = NULL;
+    DkQueue q = NULL;
+    DkCmdBuf cb = NULL;
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, dev, up(h[3] + DK_SHADER_CODE_UNUSABLE_SIZE, DK_MEMBLOCK_ALIGNMENT));
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
+    code = o2n_nvn_memblock(&mm);
+    dkMemBlockMakerDefaults(&mm, dev, up(MB_CMD + MB_TS + KINDS * MB_PARAMS, DK_MEMBLOCK_ALIGNMENT));
+    data = code ? o2n_nvn_memblock(&mm) : NULL;
+    dkMemBlockMakerDefaults(&mm, dev, up(MB_WORDS * 8u, DK_MEMBLOCK_ALIGNMENT));
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    mem = data ? o2n_nvn_memblock(&mm) : NULL;
+    uint32_t e0 = o2n_nvn_dk_errors();
+    /* The register count is the third word of the program header, at the
+       offset the module's header gives (h[4]): the same code with more. */
+    DkShader sh[KINDS];
+    static uint8_t ctl[KINDS][0x400];
+    bool ok = mem != NULL;
+    uint32_t at = 0;
+    if (ok) {
+        memcpy(&at, benchmesh_csh_dksh + 16, 4);
+        ok = at + 12u <= h[2];
+        memcpy(dkMemBlockGetCpuAddr(code), benchmesh_csh_dksh + h[2], h[3]);
+    }
+    for (unsigned k = 0; ok && k < KINDS; k++) {
+        memcpy(ctl[k], benchmesh_csh_dksh, h[2]);
+        uint32_t own;
+        memcpy(&own, ctl[k] + at + 8u, 4);
+        if (own < kinds[k].regs) {
+            memcpy(ctl[k] + at + 8u, &kinds[k].regs, 4);
+        }
+        DkShaderMaker sm;
+        dkShaderMakerDefaults(&sm, code, 0);
+        sm.control = ctl[k];
+        dkShaderInitialize(&sh[k], &sm);
+        ok = o2n_nvn_dk_errors() == e0 && dkShaderIsValid(&sh[k]);
+    }
+    if (ok) {
+        DkQueueMaker qm;
+        dkQueueMakerDefaults(&qm, dev);
+        qm.flags = DkQueueFlags_Graphics | DkQueueFlags_Compute | DkQueueFlags_MediumPrio;
+        q = dkQueueCreate(&qm);
+        DkCmdBufMaker cbm;
+        dkCmdBufMakerDefaults(&cbm, dev);
+        cb = q ? dkCmdBufCreate(&cbm) : NULL;
+        ok = cb && o2n_nvn_dk_errors() == e0;
+    }
+    if (!ok) {
+        O2N_ERR("gfx bench: mesh workgroups: setup failed");
+        goto out;
+    }
+    uint32_t *w = dkMemBlockGetCpuAddr(mem);
+    uint32_t x = 12345u;
+    for (uint32_t i = 0; i < MB_WORDS; i++) {
+        x = x * 1664525u + 1013904223u;
+        w[i] = x >> 12;
+    }
+    uint8_t *d = dkMemBlockGetCpuAddr(data);
+    memset(d + MB_CMD, 0, MB_TS);
+    for (unsigned k = 0; k < KINDS; k++) {
+        const uint32_t p[4] = {kinds[k].mode, kinds[k].turns, MB_WORDS - 1u, kinds[k].step};
+        memcpy(d + MB_CMD + MB_TS + k * MB_PARAMS, p, sizeof(p));
+    }
+    DkGpuAddr g = dkMemBlockGetGpuAddr(data);
+    for (unsigned pass = 0; pass < 2; pass++) {
+        dkCmdBufClear(cb);
+        dkCmdBufAddMemory(cb, data, 0, MB_CMD);
+        dkCmdBufBindStorageBuffer(cb, DkStage_Compute, 0, dkMemBlockGetGpuAddr(mem), MB_WORDS * 8u);
+        for (unsigned k = 0; k < KINDS; k++) {
+            const DkShader *p = &sh[k];
+            dkCmdBufBindShaders(cb, DkStageFlag_Compute, &p, 1);
+            dkCmdBufBindUniformBuffer(cb, DkStage_Compute, 0, g + MB_CMD + MB_TS + k * MB_PARAMS, MB_PARAMS);
+            for (unsigned c = 0; c < COUNTS; c++) {
+                DkGpuAddr ts = g + MB_CMD + (k * COUNTS + c) * 32u;
+                dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+                dkCmdBufReportCounter(cb, DkCounter_Timestamp, ts);
+                dkCmdBufDispatchCompute(cb, counts[c], 1, 1);
+                dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+                dkCmdBufReportCounter(cb, DkCounter_Timestamp, ts + 16u);
+            }
+        }
+        dkQueueSubmitCommands(q, dkCmdBufFinishList(cb));
+        DkFence done;
+        dkQueueSignalFence(q, &done, true);
+        dkQueueFlush(q);
+        DkResult wr = dkFenceWait(&done, BENCH_WAIT_NS);
+        if (wr != DkResult_Success || o2n_nvn_dk_errors() != e0) {
+            O2N_ERR("gfx bench: mesh workgroups: the GPU work did not finish (wait %d)", wr);
+            return; /* the queue may still run: its memory is not freed */
+        }
+    }
+    const volatile uint64_t *rep = (const volatile uint64_t *)(d + MB_CMD);
+    O2N_INFO("gfx bench: mesh workgroups of 32 threads, us for 1, 2, 4, 8, 16, 32, 64 and 256 at once:");
+    for (unsigned k = 0; k < KINDS; k++) {
+        char line[160];
+        size_t n = 0;
+        for (unsigned c = 0; c < COUNTS && n < sizeof(line); c++) {
+            uint64_t a = rep[(k * COUNTS + c) * 4u + 1u], e = rep[(k * COUNTS + c) * 4u + 3u];
+            uint64_t us10 = a && e > a ? ticks_ns(e - a) / 100u : 0;
+            int r = snprintf(line + n, sizeof(line) - n, " %lu.%lu", (unsigned long)(us10 / 10u),
+                             (unsigned long)(us10 % 10u));
+            n += r > 0 ? (size_t)r : 0;
+        }
+        O2N_INFO("gfx bench:   %s, %u registers:%s", kinds[k].name, kinds[k].regs, line);
+    }
+out:
+    if (q) {
+        dkQueueDestroy(q);
+    }
+    if (cb) {
+        dkCmdBufDestroy(cb);
+    }
+    DkMemBlock *mb[3] = {&mem, &data, &code};
+    for (unsigned i = 0; i < 3; i++) {
+        if (*mb[i]) {
+            dkMemBlockDestroy(*mb[i]);
         }
     }
 }

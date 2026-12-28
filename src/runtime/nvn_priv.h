@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "o2n/bcalias.h"
+#include "o2n/fpsblock.h"
 #include "o2n/gfx.h"
 #include "o2n/gmem.h"
 #include "o2n/gsfold.h"
@@ -491,6 +492,7 @@ typedef struct {
     uint64_t lr;        /* the game's call that made it (memory status: the largest pools) */
     uint64_t vwin[2];   /* virtual pools: the 2 MiB windows asked for so far (first 128) */
     uint64_t vbig;      /* virtual pools: the largest range asked for at once */
+    bool parts;         /* gpu_pool_parts treats it as a shader code pool (nvn_dk.c pool_block) */
     uint64_t gb_bytes;  /* bytes given back when it was made (o2n/giveback.h; service thread) */
     /* Pool offsets that span the levels textures left out (texture_size),
        given back with their data; 0, 0: none (service thread). */
@@ -851,6 +853,13 @@ typedef struct {
        raw_stage); NVN_RAW_KIND_GMEM: the fork's o2nGlobal* shaders (0x80 /
        0x81 only: nvn_dk.c gmem_table); 0 neither. Set at load. */
     uint8_t raw_kind;
+    /* A pixel shader's o2n_halfpix answer (O2N_HALFPIX_*). */
+    uint8_t halfpix;
+    /* shader_code_keep_mib (nvn_dk.c sh_use): its code's place, the present
+       that used it last; gone: its code made room for another's. */
+    uint8_t gone;
+    uint32_t code_blk, code_off, code_len;
+    uint64_t used_at;
     NvnC2Tex c2tex[]; /* nc2tex of them, allocated with the shader */
 } NvnShader;
 
@@ -1088,6 +1097,13 @@ typedef struct {
     /* Set by nvn_dk.c emit_bindings: a bound shader reads a storage buffer
        the game bound no address for (bit 0 graphics, bit 1 compute). */
     uint8_t sbuf_missing;
+    /* Half the pixels across (nvn_dk.c half_set): the bound pass may be drawn
+       so, the GPU is set so, the pass's targets' odd width (else 0); the
+       game's multisample state, and whether it asks for more than one
+       sample's worth. */
+    uint8_t half_pass, half, have_ms, ms_multi;
+    uint16_t half_w;
+    DkMultisampleState ms;
     /* A draw or render-target clear since the last game barrier that waits
        for them and invalidates the texture cache (nvn_dk.c
        OP_RENDER_TARGETS: gpu_target_barrier). */
@@ -1147,7 +1163,7 @@ typedef struct {
    (NVN games ask for 2 or 3), so a game that renders ahead of the display
    (triple buffering) can; 4 with gpu_swapchain_images = 4 (the Switch 1
    NVN driver allows 4 textures in a window). */
-#define NVN_SC_IMAGES_MAX 4
+#define NVN_SC_IMAGES_MAX 5 /* frame generation: four pictures a frame, and the one on the display */
 
 typedef struct {
     uint32_t used;
@@ -1582,6 +1598,7 @@ uint32_t o2n_nvn_cstest(DkDevice dev);
    (o2n_nvn_bench_layer_register_ok), no timing; for a boot without
    Diagnostics whose game folds draws (o2n_nvn_gs_fold_wanted). */
 void o2n_nvn_bench(DkDevice dev, bool layers_only);
+void o2n_nvn_mesh_bench(DkDevice dev);
 /* Whether gpu_gs_fold is on or alternate in this boot and the pack's
    shaders.gsfold holds at least one recipe. */
 bool o2n_nvn_gs_fold_wanted(void);
@@ -1629,6 +1646,7 @@ static inline DkImageFormat nvn_window_raw_format(uint32_t nvn_format)
     }
 }
 void o2n_up_failed(void);
+void o2n_up_set_strength(float s); /* O2N_UP_SHARP's; service thread */
 /* drawfix 8192: built-in known-good shaders (nvn_bench.c). */
 bool o2n_nvn_debug_shaders(DkDevice dev, const DkShader **vs, const DkShader **fs);
 /* Scene upscaler (scene_upscale, nvn_dk.c scene_stretch) and FXAA
@@ -1664,14 +1682,25 @@ bool o2n_up_dlss(uint32_t mode, bool fxaa, const DkFence *before, const DkImage 
 void o2n_up_fini(void);
 /* Frame generation (nvn_framegen.c), service thread. o2n_fg_frame: after
    *before, takes in the window texture now and, with last (the one
-   presented before it) and the frame before taken in too, makes the picture
-   halfway between them: *out is it, else NULL. False: nothing was
-   submitted; else *done is signalled when the textures are read and the
-   picture is made. o2n_fg_forget: the next frame follows none.
+   presented before it) and the frame before taken in too, makes n_at
+   pictures between them, at at[] of the way (*made). *out: set's pictures,
+   the made ones or, with none, a copy of now. False: nothing
+   was submitted; else *done is signalled when the textures are read and the
+   pictures are there. o2n_fg_send: shows one of them, scaled from sr of it to
+   w x h of a swapchain image (img_w x img_h; sharp: through O2N_UP_SHARP). o2n_fg_idle: waits for all of that. o2n_fg_forget: the next frame follows none.
    o2n_fg_failed: off after a deko3d error. */
 bool o2n_fg_frame(const DkFence *before, const DkImage *now, const DkImage *last,
-                  uint32_t nvn_format, uint32_t w, uint32_t h, DkFence *done, const DkImage **out);
+                  uint32_t nvn_format, uint32_t w, uint32_t h, const O2nFgProfile *p,
+                  const float *at, uint32_t n_at, uint32_t set, DkFence *done,
+                  const DkImage **out, bool *made);
+#define O2N_FG_SETS 2u
+void o2n_fg_send(DkSwapchain sc, const DkImage *images, uint32_t img_w, uint32_t img_h,
+                 const DkImage *pic, const DkImageRect *sr, uint32_t w, uint32_t h, bool sharp);
+void o2n_fg_idle(void);
 void o2n_fg_forget(void);
+bool o2n_fg_prepare(uint32_t w, uint32_t h); /* its queue, code and data, ahead of use */
+void o2n_fg_drop(void); /* the pictures' memory; none of them may be waiting to be shown */
+void o2n_fg_tidy(void); /* the same, when they are of another size than the last frame */
 void o2n_fg_failed(void);
 void o2n_fg_fini(void);
 void o2n_fg_window_log(uint64_t frames);

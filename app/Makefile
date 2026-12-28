@@ -15,7 +15,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 
 FRONT       ?= game
 INCLUDES    := ../include
-DATA        :=
+DATA        := ../src/runtime/art
 APP_AUTHOR  := Ounce2NX contributors
 APP_VERSION := 0.1.6.1
 NO_ICON     := 1
@@ -48,7 +48,7 @@ DK_BLIT2D     := _ZN2dk6detail12Blit2DEngineEPNS0_6CmdBufERKNS0_9ImageInfoES5_RK
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
                  -Wl,--wrap=nvGpuChannelAppendEntry \
                  -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2 \
-                 -Wl,--wrap=nvFenceWait -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D) \
+                 -Wl,--wrap=nvFenceWait -Wl,--wrap=viOpenDisplay -Wl,--wrap=bqQueueBuffer -Wl,--wrap=$(DK_BLIT2D) \
                  -Wl,--wrap=nvMapCreate -Wl,--wrap=nvMapClose -Wl,--wrap=nvAddressSpaceMap \
                  -Wl,--wrap=nvAddressSpaceMapFixed -Wl,--wrap=nvAddressSpaceAlloc -Wl,--wrap=nvAddressSpaceUnmap
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
@@ -91,7 +91,7 @@ export DEPSDIR      := $(CURDIR)/$(BUILD)
 CFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES    := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
-BINFILES    := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+BINFILES    := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.bin)))
 GLSLFILES   := $(foreach dir,$(SHADERS),$(notdir $(wildcard $(dir)/*.glsl)))
 BINFILES    += $(GLSLFILES:.glsl=.dksh)
 # The upscaler passes' tone-mapped variants (o2n/upscale.h): each

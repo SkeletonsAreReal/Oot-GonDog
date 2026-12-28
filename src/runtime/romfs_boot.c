@@ -358,11 +358,14 @@ static uint32_t g_image_err_logged;
 
 /* movies.pack over the image: ranges at absolute image offsets, sorted, not overlapping. */
 typedef struct {
-    uint64_t at, length, data;
+    uint64_t at, length, data; /* data: in the pack; IMAGE_SRC_MEM: an address */
+    uint32_t src;              /* index into g_image_src, or IMAGE_SRC_MEM */
 } ImageOvl;
+#define IMAGE_SRC_MEM UINT32_MAX
 static ImageOvl *g_image_ovl;
 static uint32_t g_image_novl;
-static O2nRomfsHandle g_image_ovl_pack;
+static O2nRomfsHandle g_image_src[1u + O2N_MOD_MAX]; /* movies.pack, then the mods' packs */
+static uint64_t g_image_virt; /* the end of the mods' files, placed after the image; or 0 */
 static uint64_t g_image_ovl_bytes;
 
 static uint32_t image_read_raw(uint64_t off, uint64_t addr, uint64_t size);
@@ -371,7 +374,8 @@ static uint32_t image_read_raw(uint64_t off, uint64_t addr, uint64_t size);
 static uint32_t image_read(uint64_t off, uint64_t addr, uint64_t size)
 {
     const ImageOvl *ov = __atomic_load_n(&g_image_ovl, __ATOMIC_ACQUIRE);
-    if (!ov || off > g_image_size || size > g_image_size - off) {
+    const uint64_t end = g_image_virt ? g_image_virt : g_image_size;
+    if (!ov || off > end || size > end - off) {
         return image_read_raw(off, addr, size);
     }
     uint64_t done = 0;
@@ -397,7 +401,15 @@ static uint32_t image_read(uint64_t off, uint64_t addr, uint64_t size)
             }
         }
         uint32_t rc;
+        if (!hit && at >= g_image_size) {
+            o2n_memset((void *)(uintptr_t)(addr + done), 0, n); /* between two files of the mods */
+            done += n;
+            continue;
+        }
         if (!hit) {
+            if (n > g_image_size - at) {
+                n = g_image_size - at;
+            }
             rc = image_read_raw(at, addr + done, n);
             if (rc) {
                 return rc;
@@ -410,7 +422,12 @@ static uint32_t image_read(uint64_t off, uint64_t addr, uint64_t size)
             n = hit->length - in;
         }
         uint64_t got = 0;
-        rc = o2n_romfs_file_read(&g_image_ovl_pack, hit->data + in, addr + done, n, &got);
+        if (hit->src == IMAGE_SRC_MEM) {
+            o2n_memcpy((void *)(uintptr_t)(addr + done), (const void *)(uintptr_t)(hit->data + in), n);
+            done += n;
+            continue;
+        }
+        rc = o2n_romfs_file_read(&g_image_src[hit->src], hit->data + in, addr + done, n, &got);
         if (rc || got == 0) {
             if (__atomic_fetch_add(&g_image_err_logged, 1, __ATOMIC_RELAXED) < 8) {
                 O2N_ERR("romfs image: %s read at 0x%lx (0x%lx bytes): 0x%x, %lu read",
@@ -995,7 +1012,8 @@ static bool image_tabs_load(ImageTabs *t, char *err, size_t errsz)
 
 /* A file of the image by its path (relative, '/' between names): its data's
    offset in the image and its size, through the image's own hash tables. */
-static bool image_find(const ImageTabs *t, const char *path, uint64_t *at, uint64_t *size)
+static bool image_find_entry(const ImageTabs *t, const char *path, uint64_t *at, uint64_t *size,
+                             uint32_t *entry)
 {
     uint32_t parent = 0; /* the root's entry */
     const char *p = path;
@@ -1022,6 +1040,9 @@ static bool image_find(const ImageTabs *t, const char *path, uint64_t *at, uint6
                 if (file) {
                     *at = t->data + o2n_rd64(e + 8);
                     *size = o2n_rd64(e + 16);
+                    if (entry) {
+                        *entry = eo;
+                    }
                     return true;
                 }
                 parent = eo;
@@ -1035,6 +1056,11 @@ static bool image_find(const ImageTabs *t, const char *path, uint64_t *at, uint6
         }
         p = slash + 1;
     }
+}
+
+static bool image_find(const ImageTabs *t, const char *path, uint64_t *at, uint64_t *size)
+{
+    return image_find_entry(t, path, at, size, NULL);
 }
 
 static int image_ovl_cmp(const void *a, const void *b)
@@ -1121,7 +1147,7 @@ static void image_overlay_start(const char *path)
                     O2N_ROVL_NAME, ents[i].path, (unsigned long)ents[i].offset);
             continue;
         }
-        ov[kept++] = (ImageOvl){at + ents[i].offset, ents[i].length, ents[i].data};
+        ov[kept++] = (ImageOvl){at + ents[i].offset, ents[i].length, ents[i].data, 0};
         bytes += ents[i].length;
     }
     if (n > 0) {
@@ -1150,13 +1176,174 @@ static void image_overlay_start(const char *path)
         free(ov);
         return;
     }
-    g_image_ovl_pack =
+    g_image_src[0] =
         (O2nRomfsHandle){.session = g_ovl_file.s.session, .object = g_ovl_file.s.object_id};
     g_image_novl = kept;
     __atomic_store_n(&g_image_ovl, ov, __ATOMIC_RELEASE);
     O2N_INFO("romfs image: %s: %u of %d ranges are served from it (0x%lx bytes; checked in %lu "
              "ms)",
              O2N_ROVL_NAME, kept, n, (unsigned long)bytes, ms);
+}
+
+/* One mod's pack: its files placed from *virt on, two ranges each into ov
+   (the file, and its offset and size in the image's file table, from
+   words). Returns how many ranges, or -1 with err set. */
+static int mod_open(const char *path, uint32_t src, const ImageTabs *tabs, uint64_t file_tab,
+                    ImageOvl *ov, uint32_t nov, uint64_t *virt, uint64_t *bytes, char *err,
+                    size_t errsz)
+{
+    static FsFile files[1u + O2N_MOD_MAX];
+    const char *dev = "sdmc:";
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    FsFile *f = &files[src];
+    if (!sd || strncmp(path, dev, strlen(dev)) != 0 ||
+        R_FAILED(fsFsOpenFile(sd, path + strlen(dev), FsOpenMode_Read, f))) {
+        snprintf(err, errsz, "it is not there");
+        return -1;
+    }
+    s64 size = 0;
+    u64 got = 0;
+    uint8_t head[O2N_ROVL_HEADER], *tab = NULL, *buf = NULL;
+    uint64_t (*words)[2] = NULL;
+    int n = -1;
+    uint32_t count = 0;
+    if (R_FAILED(fsFileGetSize(f, &size)) ||
+        R_FAILED(fsFileRead(f, 0, head, sizeof(head), FsReadOption_None, &got)) ||
+        got != sizeof(head) || memcmp(head, O2N_MODF_MAGIC, 8) != 0 ||
+        o2n_rd32(head + 12) != O2N_MODF_ENTRY || !(count = o2n_rd32(head + 8)) ||
+        count > O2N_MODF_FILES) {
+        snprintf(err, errsz, "it is not a mod pack of this version");
+        goto out;
+    }
+    const uint64_t tabn = (uint64_t)count * O2N_MODF_ENTRY;
+    tab = malloc(tabn);
+    buf = malloc(O2N_ROVL_CHECK);
+    words = calloc(count, sizeof(*words)); /* kept: the ranges point into it */
+    if (!tab || !buf || !words ||
+        R_FAILED(fsFileRead(f, O2N_ROVL_HEADER, tab, tabn, FsReadOption_None, &got)) ||
+        got != tabn) {
+        snprintf(err, errsz, "its table cannot be read");
+        goto out;
+    }
+    uint32_t r = 0;
+    uint64_t v = *virt, sum = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t *e = tab + (size_t)i * O2N_MODF_ENTRY;
+        e[0xFF] = 0;
+        const char *name = (const char *)e;
+        const uint64_t len = o2n_rd64(e + 0x100), at = o2n_rd64(e + 0x108),
+                       was = o2n_rd64(e + 0x110), check = o2n_rd64(e + 0x118);
+        uint64_t old_at = 0, old = 0;
+        uint32_t eo = 0;
+        if (!len || at > (uint64_t)size || len > (uint64_t)size - at) {
+            snprintf(err, errsz, "file %u is outside the pack", i);
+            goto out;
+        }
+        if (!image_find_entry(tabs, name, &old_at, &old, &eo)) {
+            snprintf(err, errsz, "the game has no %.80s", name);
+            goto out;
+        }
+        if (was) {
+            const uint64_t c = was < O2N_ROVL_CHECK ? was : O2N_ROVL_CHECK;
+            if (old != was || image_read_raw(old_at, (uint64_t)(uintptr_t)buf, c) != 0 ||
+                o2n_fnv64(O2N_FNV64_INIT, buf, c) != check) {
+                snprintf(err, errsz, "it was made for another version of %.80s", name);
+                goto out;
+            }
+        }
+        const uint64_t word_at = file_tab + eo + 8;
+        bool twice = false;
+        for (uint32_t k = 0; k < nov + r && !twice; k++) {
+            twice = ov[k].src == IMAGE_SRC_MEM && ov[k].at == word_at;
+        }
+        if (twice) {
+            continue;
+        }
+        words[i][0] = v - tabs->data;
+        words[i][1] = len;
+        ov[nov + r++] = (ImageOvl){word_at, 16, (uint64_t)(uintptr_t)words[i], IMAGE_SRC_MEM};
+        ov[nov + r++] = (ImageOvl){v, len, at, src};
+        v = (v + len + 0x3FFFu) & ~0x3FFFull;
+        sum += len;
+    }
+    g_image_src[src] = (O2nRomfsHandle){.session = f->s.session, .object = f->s.object_id};
+    *virt = v;
+    *bytes += sum;
+    n = (int)r;
+out:
+    free(tab);
+    free(buf);
+    if (n < 0) {
+        free(words);
+        fsFileClose(f);
+    }
+    return n;
+}
+
+void o2n_romfs_mods_start(const char *dir, const char *const *packs, uint32_t npacks)
+{
+    if (!npacks) {
+        return;
+    }
+    if (!g_image_nparts) {
+        O2N_ERR("mods: only a game served from its RomFS image takes them; none is used");
+        return;
+    }
+    const u64 t0 = armGetSystemTick();
+    ImageTabs tabs;
+    char err[160] = "";
+    if (!image_tabs_load(&tabs, err, sizeof(err))) {
+        O2N_ERR("mods: %s; none is used", err);
+        return;
+    }
+    uint8_t h[8];
+    const uint32_t base = g_image_novl;
+    ImageOvl *ov = calloc(base + 2u * O2N_MODF_FILES * O2N_MOD_MAX, sizeof(*ov));
+    if (!ov || image_read_raw(0x38, (uint64_t)(uintptr_t)h, sizeof(h)) != 0) {
+        O2N_ERR("mods: no memory for their files; none is used");
+        free(ov);
+        image_tabs_free(&tabs);
+        return;
+    }
+    if (base) {
+        memcpy(ov, g_image_ovl, base * sizeof(*ov));
+    }
+    uint32_t n = base;
+    uint64_t virt = (g_image_size + 0x3FFFu) & ~0x3FFFull, bytes = 0;
+    for (uint32_t i = 0; i < npacks && i < O2N_MOD_MAX; i++) {
+        char path[O2N_PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/mods/%s.pack", dir, packs[i]) >= (int)sizeof(path)) {
+            continue;
+        }
+        const int got = mod_open(path, 1u + i, &tabs, o2n_rd64(h), ov, n, &virt, &bytes, err,
+                                 sizeof(err));
+        if (got < 0) {
+            O2N_ERR("mods: %s is not used: %s", path, err);
+            continue;
+        }
+        n += (uint32_t)got;
+        O2N_INFO("mods: %s: %u files of the game replaced", path, (uint32_t)got / 2u);
+    }
+    image_tabs_free(&tabs);
+    qsort(ov, n, sizeof(*ov), image_ovl_cmp);
+    for (uint32_t i = 1; i < n; i++) {
+        if (ov[i - 1].at + ov[i - 1].length > ov[i].at) {
+            O2N_ERR("mods: two ranges overlap in the image; none is used");
+            n = base;
+        }
+    }
+    if (n == base) {
+        free(ov);
+        return;
+    }
+    ImageOvl *old = g_image_ovl; /* the game has not started: nobody reads it */
+    g_image_novl = n;
+    g_image_virt = virt;
+    g_storage.size = virt;
+    __atomic_store_n(&g_image_ovl, ov, __ATOMIC_RELEASE);
+    free(old);
+    O2N_INFO("mods: 0x%lx bytes served from their packs (%lu ms)", (unsigned long)bytes,
+             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull));
 }
 
 void o2n_romfs_overlay_start(const char *path)

@@ -1,6 +1,7 @@
 #include "o2n/gmem.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 bool o2n_gmem_add(O2nGmemMap *map, uint64_t guest, uint64_t size, uint64_t host)
 {
@@ -344,6 +345,98 @@ void o2n_gmem_index(uint32_t *words, O2nGmemIndex *stats)
     if (chunk != UINT64_MAX) {
         index_put(words, chunk, first, rows - 1, &st);
     }
+    if (stats) {
+        *stats = st;
+    }
+}
+
+/* Whether the entry is there now: false when its set is full. */
+static bool quick_put(uint32_t *set, uint32_t delta, uint32_t word)
+{
+    for (uint32_t k = 0; k < 2; k++) {
+        if (!set[2 * k + 1]) {
+            set[2 * k] = delta;
+            set[2 * k + 1] = word;
+            return true;
+        }
+        if (set[2 * k + 1] >> 18 == word >> 18) {
+            return true; /* a second range of the page: searched as before */
+        }
+    }
+    return false;
+}
+
+/* A range's part inside one 2 MiB chunk. */
+typedef struct {
+    uint64_t base, x, end; /* the chunk's start; the part's start and end */
+    uint32_t delta, ext;   /* word 0 and the low bits of word 1 by chunk */
+} QuickPart;
+
+static void quick_pages(uint32_t *pages, const QuickPart *p, O2nGmemQuick *st)
+{
+    const uint32_t span = (uint32_t)((p->end - 1 - p->base) >> 12) << 9 | (uint32_t)((p->x - p->base) >> 12);
+    for (uint32_t n = (uint32_t)(p->x >> 16); n <= (uint32_t)((p->end - 1) >> 16); n++) {
+        const uint32_t t = n >> 14;
+        const uint32_t s = (n ^ t * O2N_GMEM_QMIX) & (O2N_GMEM_QPAGE - 1);
+        const bool ok = quick_put(pages + s * 4u, p->delta & 0xFFFFFFFu, 1u << 28 | t << 18 | span);
+        st->pages += ok;
+        st->full += !ok;
+    }
+}
+
+/* The chunk's largest part; by page when its set is full. */
+static void quick_chunk(uint32_t *pages, uint32_t *chunks, const QuickPart *p, O2nGmemQuick *st)
+{
+    if (p->end == p->x) {
+        return;
+    }
+    const uint32_t n = (uint32_t)(p->x >> O2N_GMEM_HINT_SHIFT), t = n >> 11;
+    const uint32_t s = (n ^ t * O2N_GMEM_QMIX) & (O2N_GMEM_QCHUNK - 1);
+    if (quick_put(chunks + s * 4u, p->delta, 1u << 28 | t << 18 | p->ext)) {
+        st->chunks++;
+    } else {
+        quick_pages(pages, p, st);
+    }
+}
+
+void o2n_gmem_quick(uint32_t *words, O2nGmemQuick *stats)
+{
+    O2nGmemQuick st = {0, 0, 0, 0};
+    const uint32_t rows = words[7] < O2N_GMEM_MAX_ENTRIES ? words[7] : O2N_GMEM_MAX_ENTRIES;
+    uint32_t *pages = words + O2N_GMEM_TABLE_WORDS, *chunks = pages + O2N_GMEM_QPAGE * 4u;
+    memset(pages, 0, (O2N_GMEM_ALL_WORDS - O2N_GMEM_TABLE_WORDS) * sizeof(*pages));
+    const uint64_t low = (1u << O2N_GMEM_HINT_SHIFT) - 1, top = 1ull << 40;
+    QuickPart best = {UINT64_MAX, 0, 0, 0, 0}; /* the largest part so far of the chunk being read */
+    for (uint32_t i = 1; i < rows; i++) {
+        const uint32_t *e = words + i * O2N_GMEM_ENTRY_WORDS;
+        const uint64_t a = e[0] | (uint64_t)e[1] << 32, b = e[2] | (uint64_t)e[3] << 32;
+        const uint64_t d = e[4] | (uint64_t)e[5] << 32;
+        if (((a | b | d) & 0xFFF) || b > top || a + d >= top || b + d > top) {
+            st.odd++;
+            continue;
+        }
+        for (uint64_t x = a; x < b;) {
+            QuickPart p = {x & ~low, x, 0, (uint32_t)(d >> 12) & 0xFFFFFFFu, 0};
+            p.end = b - p.base > low ? p.base + low + 1 : b;
+            p.ext = (uint32_t)((p.end - 1 - p.base) >> 12) << 9 | (uint32_t)((x - p.base) >> 12);
+            if (p.end - x == low + 1) {
+                const uint64_t pre = (p.base - a) >> O2N_GMEM_HINT_SHIFT, post = (b - p.end) >> O2N_GMEM_HINT_SHIFT;
+                p.delta |= 1u << 28;
+                p.ext = (uint32_t)(post < 511 ? post : 511) << 9 | (uint32_t)(pre < 511 ? pre : 511);
+            }
+            x = p.end;
+            if (p.base != best.base) {
+                quick_chunk(pages, chunks, &best, &st);
+                best = p;
+            } else if (p.end - p.x > best.end - best.x) {
+                quick_pages(pages, &best, &st);
+                best = p;
+            } else {
+                quick_pages(pages, &p, &st);
+            }
+        }
+    }
+    quick_chunk(pages, chunks, &best, &st);
     if (stats) {
         *stats = st;
     }

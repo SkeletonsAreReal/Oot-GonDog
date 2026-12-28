@@ -271,6 +271,7 @@ void *o2n_gfx_take_window(void)
     }
     if (g_cur == &g_game_fb) {
         framebufferClose(&g_game_fb);
+        framebufferClose(&g_boot_fb); /* under the game's layer; nothing shows on it again */
         g_cur = NULL;
         g_o2n_gfx.nvn_window = true;
         O2N_INFO("gfx: the game layer's framebuffer is closed; NVN presents on it from now on "
@@ -291,6 +292,23 @@ Result __wrap_viOpenDisplay(const char *name, ViDisplay *d)
         g_display = *d;
     }
     return rc;
+}
+
+/* How many pictures the display had not taken yet when the last one was sent. */
+static uint32_t g_images_left;
+Result __real_bqQueueBuffer(Binder *b, s32 buf, const BqBufferInput *input, BqBufferOutput *output);
+Result __wrap_bqQueueBuffer(Binder *b, s32 buf, const BqBufferInput *input, BqBufferOutput *output)
+{
+    Result rc = __real_bqQueueBuffer(b, buf, input, output);
+    if (R_SUCCEEDED(rc) && output) {
+        __atomic_store_n(&g_images_left, output->numPendingBuffers, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
+
+uint32_t o2n_gfx_images_left(void)
+{
+    return __atomic_load_n(&g_images_left, __ATOMIC_RELAXED);
 }
 
 /* The default display's vsync event (vi 5202), got once and kept: the

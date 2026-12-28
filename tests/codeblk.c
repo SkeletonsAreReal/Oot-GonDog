@@ -77,6 +77,51 @@ int main(void)
     CHECK(!o2n_codeblk_ahead_due(O2N_CODE_AHEAD_HALF, 4 * MIB, 4 * MIB, false, 1));
     CHECK(o2n_codeblk_ahead_skip(O2N_CODE_AHEAD_HALF) == 600 &&
           o2n_codeblk_ahead_skip(O2N_CODE_AHEAD_ON) == 60);
+    /* shader_code_keep_mib: a thousand rounds of random goes and takes. No byte
+       is ever given twice, the count is right, and all of it merges back. */
+    {
+        enum { U = 256, BLKS = 3, PER = 4096, LIVE = 900 };
+        static uint8_t own[BLKS][PER];
+        static O2nCodeRoom m;
+        static O2nCodeRange live[LIVE];
+        uint32_t nl = 0;
+        uint64_t x = 88172645463325252ull, room = 0;
+        for (uint32_t b = 0; b < BLKS; b++) {
+            o2n_code_room_put(&m, b, 0, PER * U);
+            room += PER * U;
+        }
+        for (uint32_t i = 0; i < 200000; i++) {
+            x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+            uint32_t b, at, sz = (uint32_t)(x % 40 + 1) * U;
+            if ((x >> 32 & 1) && nl < LIVE && o2n_code_room_take(&m, sz, &b, &at)) {
+                CHECK(b < BLKS && at + sz <= PER * U);
+                for (uint32_t u = at / U; u < (at + sz) / U; u++) {
+                    CHECK(!own[b][u]);
+                    own[b][u] = 1;
+                }
+                live[nl++] = (O2nCodeRange){b, at, sz};
+                room -= sz;
+            } else if (nl) {
+                const uint32_t k = (uint32_t)(x >> 40) % nl;
+                const O2nCodeRange r = live[k];
+                live[k] = live[--nl];
+                for (uint32_t u = r.off / U; u < (r.off + r.size) / U; u++) {
+                    CHECK(own[r.blk][u]);
+                    own[r.blk][u] = 0;
+                }
+                o2n_code_room_put(&m, r.blk, r.off, r.size);
+                room += r.size;
+            }
+            CHECK(m.bytes == room);
+        }
+        while (nl) {
+            const O2nCodeRange r = live[--nl];
+            o2n_code_room_put(&m, r.blk, r.off, r.size);
+        }
+        CHECK(m.n == BLKS && m.bytes == (uint64_t)BLKS * PER * U);
+        uint32_t b, at;
+        CHECK(!o2n_code_room_take(&m, PER * U + U, &b, &at) && !o2n_code_room_take(&m, 0, &b, &at));
+    }
     puts("codeblk passed");
     return 0;
 }

@@ -223,6 +223,96 @@ static inline bool o2n_pack_burst_takes(uint32_t since, uint32_t backn, bool hot
     return !guard || !hot || !backn || since >= O2N_PACK_HOT_HOLD_S;
 }
 
+/* memory_pack_keep (o2n/config.h). Ocarina of Time's adult Hyrule Field (test
+ * 121): 190 to 360 MiB stayed free for minutes while 1000 to 2000 chunks were
+ * packed every 10 s and as many came back, some 600 of them from the card, 4 to
+ * 7 ms each: 30 to 50 MiB of what the game used was out of memory at any time,
+ * and the free memory would have held it. Bursts and the card's copies aim at
+ * keep and O2N_PACK_KEEP_MORE above it then, not at 256 and 384 MiB; and a chunk
+ * that keeps coming back hot is left twice as long each time, up to
+ * O2N_PACK_HOT_HOLD_MOST_S: some 340 MiB of them went round once a minute. */
+#define O2N_PACK_KEEP_MORE (64ull << 20)
+#define O2N_PACK_HOT_HOLD_MOST_S 480u
+
+static inline bool o2n_pack_hot_held(uint32_t since, uint32_t backn, bool hot)
+{
+    if (!hot || !backn) {
+        return false;
+    }
+    const uint32_t hold = O2N_PACK_HOT_HOLD_S << (backn < 4 ? backn - 1 : 3);
+    return since < (hold < O2N_PACK_HOT_HOLD_MOST_S ? hold : O2N_PACK_HOT_HOLD_MOST_S);
+}
+
+/* What a pass that no thread waits for may pack of the ask bytes it still wants:
+ * no further than keep and O2N_PACK_KEEP_MORE of free memory. Passes want 512 MiB
+ * and more free; in that field they packed twice what the bursts did. */
+static inline uint64_t o2n_pack_keep_ask(uint64_t ask, uint64_t left, uint64_t keep)
+{
+    if (!keep) {
+        return ask;
+    }
+    const uint64_t to = keep + O2N_PACK_KEEP_MORE;
+    const uint64_t room = left < to ? to - left : 0;
+    return ask < room ? ask : room;
+}
+
+/* Where the bursts of a memory_pack_keep run start and end. While the free
+ * memory falls fast a scene loads: it wants more than play does, so both are
+ * O2N_PACK_KEEP_MORE higher then. Test 121 went from 292 MiB free to none in
+ * 340 frames at a border of Hyrule Field, and stood still for 0.5 and 1 s. */
+static inline uint64_t o2n_pack_keep_below(uint64_t keep, bool fall)
+{
+    return keep + (fall ? O2N_PACK_KEEP_MORE : 0);
+}
+
+static inline uint64_t o2n_pack_keep_to(uint64_t keep, bool fall)
+{
+    return o2n_pack_keep_below(keep, fall) + O2N_PACK_KEEP_MORE;
+}
+
+/* memory_pack_card_near: a chunk read from the card brings the chunks after it
+ * in the game's memory along when they lie next to it there too. Whether that
+ * pays is counted as it goes: of O2N_NEAR_ROUND chunks brought along, under
+ * O2N_NEAR_LEAST percent used means it rests O2N_NEAR_REST_S seconds. */
+#define O2N_NEAR_CHUNKS 3u   /* chunks looked at after the one wanted */
+#define O2N_NEAR_PAGES 4u    /* store pages a read, 256 KiB */
+#define O2N_NEAR_ROUND 192u
+#define O2N_NEAR_LEAST 40u
+#define O2N_NEAR_REST_S 60u
+
+typedef struct {
+    uint32_t brought, used; /* this round's */
+    uint32_t rest_until;    /* seconds */
+    uint32_t rests;
+} O2nNear;
+
+static inline bool o2n_near_on(const O2nNear *n, uint32_t now)
+{
+    return now >= n->rest_until;
+}
+
+/* Before a round's end the last ones brought had no time to be used: it ends
+ * at the next read once full, and counts all uses up to then. */
+static inline void o2n_near_brought(O2nNear *n, uint32_t chunks, uint32_t now)
+{
+    if (n->brought >= O2N_NEAR_ROUND) {
+        if ((uint64_t)n->used * 100u < (uint64_t)n->brought * O2N_NEAR_LEAST) {
+            n->rest_until = now + O2N_NEAR_REST_S;
+            n->rests++;
+        }
+        n->brought = n->used = 0;
+    }
+    n->brought += chunks;
+}
+
+/* Whether the steady packing (memory_pack_steady, up to 768 MiB free) rests:
+ * with keep, while what it packs keeps coming back, it stops where the bursts
+ * and the passes do. In calm play it goes on, for what is cold then stays so. */
+static inline bool o2n_pack_keep_rest(const O2nPackPolicy *p, uint64_t left, uint64_t keep)
+{
+    return keep && p->thrash && left >= keep + O2N_PACK_KEEP_MORE;
+}
+
 typedef struct {
     uint64_t off_until_ns; /* the guard is off before this (ns), 0 on */
     uint64_t stages;       /* guarded stages */

@@ -89,3 +89,69 @@ static inline uint32_t o2n_codeblk_smaller(uint32_t bs, uint32_t need)
     uint32_t half = (bs / 2u) & ~(O2N_CODE_GRAIN - 1u);
     return half > floor ? half : floor;
 }
+/* shader_code_keep_mib: once the blocks hold that much, the code of shaders
+ * nothing used for O2N_CODE_OLD presents makes room for the next ones, and is
+ * read from the pack again if one is used after all. The room is a list of
+ * ranges in the blocks, neighbours merged; a full list forgets the range (its
+ * room is lost until the device closes, nothing else). */
+#define O2N_CODE_OLD 1800u
+#define O2N_CODE_ROOM_N 1024u
+#define O2N_CODE_ROOM_GOAL (2u << 20) /* room to make at a time */
+
+typedef struct {
+    uint32_t blk, off, size;
+} O2nCodeRange;
+
+typedef struct {
+    O2nCodeRange r[O2N_CODE_ROOM_N];
+    uint32_t n;
+    uint64_t bytes;
+} O2nCodeRoom;
+
+static inline void o2n_code_room_put(O2nCodeRoom *m, uint32_t blk, uint32_t off, uint32_t size)
+{
+    if (!size) {
+        return;
+    }
+    m->bytes += size;
+    for (uint32_t i = 0; i < m->n;) {
+        O2nCodeRange *q = &m->r[i];
+        if (q->blk == blk && (q->off + q->size == off || off + size == q->off)) {
+            off = q->off < off ? q->off : off;
+            size += q->size;
+            *q = m->r[--m->n];
+            i = 0; /* the merged range may touch one passed already */
+            continue;
+        }
+        i++;
+    }
+    if (m->n == O2N_CODE_ROOM_N) {
+        m->bytes -= size;
+        return;
+    }
+    m->r[m->n++] = (O2nCodeRange){blk, off, size};
+}
+
+/* The smallest range that holds size bytes; false when none does. */
+static inline bool o2n_code_room_take(O2nCodeRoom *m, uint32_t size, uint32_t *blk, uint32_t *off)
+{
+    uint32_t b = m->n;
+    for (uint32_t i = 0; i < m->n; i++) {
+        if (m->r[i].size >= size && (b == m->n || m->r[i].size < m->r[b].size)) {
+            b = i;
+        }
+    }
+    if (b == m->n || !size) {
+        return false;
+    }
+    *blk = m->r[b].blk;
+    *off = m->r[b].off;
+    m->r[b].off += size;
+    m->r[b].size -= size;
+    m->bytes -= size;
+    if (!m->r[b].size) {
+        m->r[b] = m->r[--m->n];
+    }
+    return true;
+}
+

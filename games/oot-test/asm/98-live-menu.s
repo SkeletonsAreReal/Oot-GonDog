@@ -12,6 +12,9 @@
 //
 // Resolution: main+0x31c3fe0 gives each frame's share from the level the game
 // picked; here the share it loads is replaced. w10 and w11 are free there.
+// The compiler put that function inline twice in main+0x805a..: the per-frame
+// step and its change of level. Until prueba102 only the first was replaced,
+// so the size fell back to the game's after the first slow frame.
 //
 // Trees: the game's default distances (Dist_LowTree 135) take the factor
 // twice, as rows 85 and 87 did together; a scene's own take it once.
@@ -22,10 +25,13 @@
 // With the menu shut, plus and minus together are taken out too.
 // 0xda7a0xx: adrp x<n>, the data page (o2n/patch.h O2N_CAVE_DATA_MAGIC).
 //! base = 0x500
-//! option = res:auto on Resolución: 546x307 (auto)
+//! option = res:auto on Resolución: 546x307 o más
+//! option = res:rapida off Resolución: Rápida
+//! option = res:adapta off Resolución: Automática
 //! option = res:640 off Resolución: 640x360
 //! option = res:768 off Resolución: 768x432
-//! option = res:1024 off Resolución: 1024x576
+//! option = res:1024 off Resolución: 1024 Rápida
+//! option = res:1024c off Resolución: 1024 Completa
 //! option = obj:cerca on Objetos: Cerca
 //! option = obj:media off Objetos: Media
 //! option = obj:lejos off Objetos: Lejos
@@ -40,14 +46,44 @@
 //! option = pla:todas off Plantas: Todas
 //! option = hoj:off on Sombra de hojas: No
 //! option = hoj:on off Sombra de hojas: Sí
+//! option = flu:off on Fluidez: No
+//! option = flu:baja off Fluidez: Baja
+//! option = flu:on off Fluidez: Media
+//! option = flu:calidad off Fluidez: Calidad
+//! option = flu:alta off Fluidez: Alta
+//! option = flu:extrema off Fluidez: Extrema
+//! option = tope:30 on Tope de Fluidez: 30
+//! option = tope:60 off Tope de Fluidez: 60
+//! option = nit:no off Nitidez: No
+//! option = nit:media on Nitidez: Media
+//! option = nit:alta off Nitidez: Alta
+//! option = lej:todas off Plantas lejanas: Completas
+//! option = lej:simples on Plantas lejanas: Simples
+//! option = lej:minimas off Plantas lejanas: Mínimas
+//! option = mod:link on Modelo: Link
+//! option = mod:malon off Modelo: Malon
+//! option = tex:normal on Texturas: Normal
+//! option = tex:alta off Texturas: Alta
+//! option = sue:normal on Suelo: Normal
+//! option = sue:nitido off Suelo: Nítido
+//! mod = @sue:nitido suelo-1
+//! mod = @sue:nitido suelo-2
+//! mod = @sue:nitido suelo-3
+//! mod = @sue:nitido suelo-4
+//! mod = @sue:nitido suelo-5
+//! mod = @mod:malon malon
+//! mod = @tex:alta personajes-alta
 //! quality = Rendimiento res:auto obj:cerca arb:cerca pla:pocas hoj:off
 //! quality = Medio res:640 obj:media arb:media pla:medias hoj:off
-//! quality = Calidad res:768 obj:lejos arb:lejos pla:muchas hoj:on
+//! quality = Calidad res:adapta obj:lejos arb:lejos pla:muchas hoj:on
 //! quality = Extremo res:1024 obj:max arb:max pla:todas hoj:on
-//! live = @res:auto 0x804 0x0
+//! live = @res:auto 0x804 rise
+//! live = @res:rapida 0x804 half
+//! live = @res:adapta 0x804 auto
 //! live = @res:640 0x804 0x3f200000
 //! live = @res:768 0x804 0x3f400000
-//! live = @res:1024 0x804 0x3f800000
+//! live = @res:1024 0x804 full
+//! live = @res:1024c 0x804 0x3f800000
 //! live = @obj:cerca 0x808 0x3e800000
 //! live = @obj:cerca 0x810 0x1
 //! live = @obj:cerca 0xf00 0x30
@@ -60,6 +96,20 @@
 //! live = @obj:max 0x808 0x40000000
 //! live = @obj:max 0x810 0x0
 //! live = @obj:max 0xf00 0x0
+//! live = @flu:off 0xf04 0x0
+//! live = @flu:baja 0xf04 0x1
+//! live = @flu:on 0xf04 0x2
+//! live = @flu:calidad 0xf04 0x3
+//! live = @flu:alta 0xf04 0x4
+//! live = @flu:extrema 0xf04 0x5
+//! live = @tope:30 0xf0c 0x2
+//! live = @tope:60 0xf0c 0x1
+//! live = @nit:no 0xf14 0x0
+//! live = @nit:media 0xf14 0x1
+//! live = @nit:alta 0xf14 0x2
+//! live = @lej:todas 0xf08 0x0
+//! live = @lej:simples 0xf08 0x3f800000
+//! live = @lej:minimas 0xf08 0x40200000
 //! live = @arb:cerca 0x80c 0x3e800000
 //! live = @arb:media 0x80c 0x3f000000
 //! live = @arb:lejos 0x80c 0x3f800000
@@ -69,6 +119,10 @@
 //! gpu_skip = @pla:muchas 4c7d6be5a7717c8d eb021183bf9b0092 bc9d26e29a45e6b6 839241636fce850a 140a2125c2e3c9ce e6df2f14035e7be7 65a079a285d693a0
 //! gpu_skip = @hoj:off a8df4b4354adef06 6a1ceebb6cff56dd
 //! patch = main+0x31c4014 0xbc5f8121 b:{res} Menu: the 3D's share of its size
+//! patch = main+0x805f20 0xbc5f8121 b:{res2} Menu: the 3D's share of its size, each frame's
+//! patch = main+0x806330 0xbc5f8121 b:{res3} Menu: the 3D's share of its size, at a change of level
+//! patch = main+0x31d3ee8 0x34000088 b:{res4} Menu: the 3D's share is applied each frame, not only at a change of level
+//! patch = main+0x31d3f34 0x1e270000 b:{res5} Menu: that share as it is, the size over 1024x576
 //! patch = main+0x7f0b8 0xbd404723 b:{d0} Menu: models' level distances
 //! patch = main+0x84dd0 0xbd404703 b:{d1} Menu: models' level distances
 //! patch = main+0x875dc 0xbd404723 b:{d2} Menu: models' level distances
@@ -101,6 +155,41 @@ res:
 res_own:
     fmov    s1, w11
     b       main_31c4018
+res2:
+    page    10
+    ldr     w11, [x10, #0x804]
+    cbnz    w11, res2_own
+    ldur    s1, [x9, #-8]          // the replaced instruction
+    b       main_805f24
+res2_own:
+    fmov    s1, w11
+    b       main_805f24
+res3:
+    page    10
+    ldr     w11, [x10, #0x804]
+    cbnz    w11, res3_own
+    ldur    s1, [x9, #-8]          // the replaced instruction
+    b       main_806334
+res3_own:
+    fmov    s1, w11
+    b       main_806334
+res4:                              // w8: 0 apply the share, 1 and 2 as before
+    page    10
+    ldr     w11, [x10, #0x804]
+    cbnz    w11, res4_set
+    cbz     w8, res4_set
+    b       main_31d3eec
+res4_set:
+    b       main_31d3ef8
+res5:                              // w8 is read after it
+    page    10
+    ldr     w11, [x10, #0x804]
+    cbnz    w11, res5_own
+    fmov    s0, w0                 // the replaced instruction
+    b       main_31d3f38
+res5_own:
+    fmov    s0, w11
+    b       main_31d3f48
 d0:
     stp     x16, x17, [sp, #-32]!
     str     d16, [sp, #16]
@@ -193,10 +282,21 @@ trees:
 trees_own:
     fmul    s0, s0, s1
     fmul    s8, s8, s1
-    fmul    s9, s9, s1
     fmul    s11, s11, s1
     fmul    s12, s12, s1
     fmul    s13, s13, s1
+    // s9, Dist_LowTreeShootLeaf (30): a cut bush throws its leaves only this
+    // near the camera. The share left it 1.9, nearer than the camera gets.
+    // Never under 10, nor over the scene's own (positive floats: as integers).
+    fmul    s1, s9, s1
+    fmov    w8, s1
+    fmov    w9, s9
+    mov     w10, #0x41200000       // 10.0
+    cmp     w9, w10
+    csel    w9, w9, w10, lt
+    cmp     w8, w9
+    csel    w8, w8, w9, gt
+    fmov    s9, w8
     ldrb    w8, [x28, #29]         // the replaced instruction
     b       main_5692bc
 under:

@@ -247,43 +247,110 @@ void o2n_modeprof_poll(void)
 
 static O2nMenu g_menu;
 static volatile uint32_t *g_menu_page;
-static char g_menu_path[O2N_PATH_MAX];
+static char g_menu_path[2][O2N_PATH_MAX]; /* menu.txt, and menu-dock.txt */
+/* The live rows' choices in the hand (0) and in the dock (1); the mod rows,
+   read at boot only, are one for both and live in menu.txt. */
+static char g_side[2][(O2N_OPTION_NAME_MAX + 1) * O2N_MENU_ROWS + 1];
+static uint32_t g_side_now;
 /* The file's text, from the service thread to the supervisor: it is the
    supervisor's while g_menu_save is set. */
-static char g_menu_text[(O2N_OPTION_NAME_MAX + 1) * O2N_MENU_ROWS + 1];
+static char g_menu_text[2][(O2N_OPTION_NAME_MAX + 1) * O2N_MENU_ROWS + 1];
 static bool g_menu_save, g_menu_unsaved;
+
+static bool menu_read(uint32_t side, char *t, size_t size)
+{
+    FILE *f = fopen(g_menu_path[side], "r");
+    if (!f) {
+        return false;
+    }
+    size_t n = fread(t, 1, size - 1, f);
+    fclose(f);
+    t[n] = 0;
+    return true;
+}
 
 void o2n_menu_boot(const O2nGameInfo *gi, O2nConfig *cfg, const char *game)
 {
     if (!gi->quality_n) {
         return;
     }
-    snprintf(g_menu_path, sizeof(g_menu_path), "%s/games/%s/menu.txt", O2N_SD_ROOT, game);
-    FILE *f = fopen(g_menu_path, "r");
-    if (!f) {
-        return;
+    snprintf(g_menu_path[0], sizeof(g_menu_path[0]), "%s/games/%s/menu.txt", O2N_SD_ROOT, game);
+    snprintf(g_menu_path[1], sizeof(g_menu_path[1]), "%s/games/%s/menu-dock.txt", O2N_SD_ROOT, game);
+    char t[sizeof(g_menu_text[0])];
+    if (menu_read(0, t, sizeof(t))) {
+        o2n_menu_load_text(gi, cfg, t);
     }
-    char t[sizeof(g_menu_text)];
-    size_t n = fread(t, 1, sizeof(t) - 1, f);
-    fclose(f);
-    t[n] = 0;
-    o2n_menu_load_text(gi, cfg, t);
+    o2n_menu_save_live(gi, cfg, g_side[0], sizeof(g_side[0]));
+    /* No file for the dock yet: the hand's choices. */
+    static O2nConfig dock;
+    dock = *cfg;
+    if (menu_read(1, t, sizeof(t))) {
+        o2n_menu_load_live(gi, &dock, t);
+    }
+    o2n_menu_save_live(gi, &dock, g_side[1], sizeof(g_side[1]));
+    /* The launcher's applet is still open, as in o2n_modeprof_boot. */
+    g_side_now = appletGetOperationMode() == AppletOperationMode_Console ? 1u : 0u;
+    if (g_side_now) {
+        *cfg = dock;
+    }
+    g_menu.dock = g_side_now != 0;
 }
 
-static bool menu_hides(const O2nGameInfo *gi)
+static bool menu_has(const O2nGameInfo *gi, uint32_t off)
 {
     for (uint32_t i = 0; i < gi->live_n; i++) {
-        if (gi->live[i].off == O2N_LIVE_HIDE) {
+        if (gi->live[i].off == off) {
             return true;
         }
     }
     return false;
 }
 
+static bool menu_hides(const O2nGameInfo *gi)
+{
+    return menu_has(gi, O2N_LIVE_HIDE);
+}
+
+/* How fast the game's world runs against the clock: each frame moves it by
+   1 / the rate the profile's code left in the page. Service thread. */
+static void speed_note(uint64_t now_ms)
+{
+    static uint64_t last, real_ms, moved_us;
+    static uint32_t n, least;
+    const uint32_t rate = __atomic_load_n(&g_menu_page[O2N_LIVE_RATE / 4u], __ATOMIC_RELAXED);
+    const uint64_t took = now_ms - last;
+    const bool first = !last;
+    last = now_ms;
+    if (first || !rate || rate > 60u || took > 200u) {
+        return; /* a load, or no such code */
+    }
+    real_ms += took;
+    moved_us += 1000000u / rate;
+    least = !n || rate < least ? rate : least;
+    if (++n >= 600u) {
+        O2N_INFO("game speed: %u%% of real time over %u frames of %u ms on average; the least rate %u",
+                 (unsigned)(moved_us / 10u / real_ms), n, (unsigned)(real_ms / n), least);
+        n = 0;
+        real_ms = moved_us = 0;
+    }
+}
+
 void o2n_menu_boot_words(const O2nGameInfo *gi, const O2nConfig *cfg, volatile uint32_t *page)
 {
     g_menu_page = page;
+    if (gi->quality_n && o2n_menu_may_half(gi)) {
+        o2n_nvn_half_can();
+    }
+    if (gi->quality_n && menu_has(gi, O2N_LIVE_SMOOTH)) {
+        o2n_nvn_smooth_can();
+    }
     o2n_menu_words(gi, cfg, page);
+    o2n_nvn_set_smooth(page[O2N_LIVE_SMOOTH / 4u]);
+    o2n_nvn_set_smooth_cap(page[O2N_LIVE_SMOOTH_CAP / 4u]);
+    o2n_nvn_set_sharp(page[O2N_LIVE_SHARP / 4u]);
+    if (gi->quality_n && menu_has(gi, O2N_LIVE_LEAN)) {
+        o2n_nvn_set_lean(page[O2N_LIVE_LEAN / 4u]);
+    }
     if (gi->quality_n) {
         const int q = o2n_menu_quality(gi, cfg);
         O2N_INFO("menu: plus and minus together open it; quality %s, %u live word(s)",
@@ -296,7 +363,7 @@ static void menu_apply(void)
     const O2nGameInfo *gi = g_mp.gi;
     uint64_t keys[O2N_SKIP_KEYS];
     O2nConfig *all[] = {&g_mp.base, &g_mp.boot};
-    char t[sizeof(g_menu_text)];
+    char t[sizeof(g_menu_text[0])];
     o2n_menu_save_text(gi, &g_mp.cur, t, sizeof(t));
     for (uint32_t i = 0; i < 2; i++) {
         o2n_menu_load_text(gi, all[i], t);
@@ -307,13 +374,77 @@ static void menu_apply(void)
     if (menu_hides(gi)) {
         o2n_nvn_set_hide_pieces(g_menu_page[O2N_LIVE_HIDE / 4u]);
     }
+    o2n_nvn_set_smooth(g_menu_page[O2N_LIVE_SMOOTH / 4u]);
+    o2n_nvn_set_smooth_cap(g_menu_page[O2N_LIVE_SMOOTH_CAP / 4u]);
+    o2n_nvn_set_sharp(g_menu_page[O2N_LIVE_SHARP / 4u]);
+    if (menu_has(gi, O2N_LIVE_LEAN)) {
+        o2n_nvn_set_lean(g_menu_page[O2N_LIVE_LEAN / 4u]);
+    }
     for (char *c = t; *c; c++) {
         *c = *c == '\n' ? ' ' : *c;
     }
     const int q = o2n_menu_quality(gi, &g_mp.cur);
     O2N_INFO("menu: quality %s: %s(%u shader(s) left out)", q < 0 ? "mixed" : gi->quality[q].name,
              t, n);
+    o2n_menu_save_live(gi, &g_mp.cur, g_side[g_side_now], sizeof(g_side[0]));
     g_menu_unsaved = true;
+}
+
+/* Into the dock or out of it: that side's choices, at once. */
+static bool menu_side(void)
+{
+    const int real = o2n_ipc_real_operation_mode();
+    if (real < 0 || (uint32_t)(real == 1) == g_side_now) {
+        return false;
+    }
+    g_side_now = real == 1;
+    g_menu.dock = g_side_now != 0;
+    O2N_INFO("menu: the %s choices now", g_side_now ? "dock's" : "hand's");
+    o2n_menu_load_live(g_mp.gi, &g_mp.cur, g_side[g_side_now]);
+    menu_apply();
+    return true;
+}
+
+void o2n_menu_gpu_frame(uint32_t gpu_us)
+{
+    static O2nAutoRes a = {.step = 1};
+    static O2nWholeFit whole;
+    static uint32_t shown;
+    if (!g_mp.gi || !g_mp.gi->quality_n || !g_menu_page || !gpu_us) {
+        return;
+    }
+    if (!o2n_menu_auto(g_mp.gi, &g_mp.cur)) {
+        memset(&a, 0, sizeof(a));
+        a.step = 1; /* whole at the smallest size, until the times say */
+        const bool full = o2n_menu_half_full(g_mp.gi, &g_mp.cur);
+        const bool half = full || o2n_menu_half(g_mp.gi, &g_mp.cur);
+        const bool was = whole.whole;
+        if (!half) {
+            memset(&whole, 0, sizeof(whole));
+        } else if (o2n_whole_fits(&whole, gpu_us) != was && shown < 200u) {
+            shown++;
+            O2N_INFO("menu: %s after a frame of %u us", was ? "half the pixels again" :
+                     "a light scene: all its pixels", gpu_us);
+        }
+        o2n_nvn_set_half(half && !whole.whole, full);
+        if (menu_hides(g_mp.gi)) {
+            o2n_nvn_set_hide_pieces(g_menu_page[O2N_LIVE_HIDE / 4u]);
+        }
+        return;
+    }
+    a.low = o2n_menu_rise(g_mp.gi, &g_mp.cur);
+    a.step = a.step < a.low ? a.low : !a.low && a.step > 4u ? 4u : a.step;
+    const uint32_t before = a.step, share = o2n_auto_res(&a, gpu_us);
+    __atomic_store_n(&g_menu_page[O2N_LIVE_SCALE / 4u], share, __ATOMIC_RELEASE);
+    o2n_nvn_set_half(!a.step, false);
+    if (menu_hides(g_mp.gi)) { /* not the file's: the menu's, from the first frame */
+        o2n_nvn_set_hide_pieces(g_menu_page[O2N_LIVE_HIDE / 4u]);
+    }
+    if (a.step != before && shown < 200u) {
+        shown++;
+        O2N_INFO("menu: automatic size: step %u to %u after a frame of %u us (next try up in %u frames)",
+                 before, a.step, gpu_us, a.wait);
+    }
 }
 
 bool o2n_menu_present(uint64_t buttons, uint64_t now_ms, bool *redraw)
@@ -322,6 +453,8 @@ bool o2n_menu_present(uint64_t buttons, uint64_t now_ms, bool *redraw)
     if (!g_mp.gi || !g_mp.gi->quality_n || !g_menu_page) {
         return false;
     }
+    speed_note(now_ms);
+    const bool side = menu_side();
     const int did = o2n_menu_step(&g_menu, g_mp.gi, &g_mp.cur, buttons, now_ms);
     if (did == O2N_MENU_CHANGED) {
         menu_apply();
@@ -329,17 +462,20 @@ bool o2n_menu_present(uint64_t buttons, uint64_t now_ms, bool *redraw)
     __atomic_store_n(&g_menu_page[O2N_LIVE_OPEN / 4u], g_menu.open || g_menu.closing ? 1u : 0u,
                      __ATOMIC_RELEASE);
     if (g_menu_unsaved && !g_menu.open && !__atomic_load_n(&g_menu_save, __ATOMIC_ACQUIRE)) {
-        o2n_menu_save_text(g_mp.gi, &g_mp.cur, g_menu_text, sizeof(g_menu_text));
+        size_t n = strlen(g_side[0]);
+        memcpy(g_menu_text[0], g_side[0], n + 1);
+        o2n_menu_save_mods(g_mp.gi, &g_mp.cur, g_menu_text[0] + n, sizeof(g_menu_text[0]) - n);
+        memcpy(g_menu_text[1], g_side[1], sizeof(g_side[1]));
         g_menu_unsaved = false;
         __atomic_store_n(&g_menu_save, true, __ATOMIC_RELEASE);
     }
-    *redraw = did != O2N_MENU_NOTHING;
+    *redraw = side || did != O2N_MENU_NOTHING;
     return g_menu.open;
 }
 
-uint32_t o2n_menu_lines(uint32_t fps10, char out[O2N_MENU_LINES][O2N_MENU_COLS + 1], uint32_t *sel)
+void o2n_menu_now(uint32_t fps10, uint32_t shown10, O2nMenuView *v)
 {
-    return o2n_menu_text(&g_menu, g_mp.gi, &g_mp.cur, fps10, out, sel);
+    o2n_menu_view(&g_menu, g_mp.gi, &g_mp.cur, fps10, shown10, v);
 }
 
 void o2n_menu_save_tick(void)
@@ -347,12 +483,14 @@ void o2n_menu_save_tick(void)
     if (!__atomic_load_n(&g_menu_save, __ATOMIC_ACQUIRE)) {
         return;
     }
-    FILE *f = fopen(g_menu_path, "w");
-    if (!f || fputs(g_menu_text, f) < 0) {
-        O2N_ERR("menu: %s was not written; the choices last until the game closes", g_menu_path);
-    }
-    if (f) {
-        fclose(f);
+    for (uint32_t i = 0; i < 2; i++) {
+        FILE *f = fopen(g_menu_path[i], "w");
+        if (!f || fputs(g_menu_text[i], f) < 0) {
+            O2N_ERR("menu: %s was not written; the choices last until the game closes", g_menu_path[i]);
+        }
+        if (f) {
+            fclose(f);
+        }
     }
     __atomic_store_n(&g_menu_save, false, __ATOMIC_RELEASE);
 }

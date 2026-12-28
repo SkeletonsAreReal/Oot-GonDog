@@ -25,7 +25,9 @@
 #include "o2n/nso.h"
 
 /* The runtime's newlib heap. It also holds the GPU driver's transfer
-   memory (O2N_NV_TRANSFERMEM, src/runtime/gfx_service.c). */
+   memory (O2N_NV_TRANSFERMEM, src/runtime/gfx_service.c). Not less than
+   80 MiB for Zelda: boot.c reads each module whole into it, and its main is 77.3
+   MiB. Test 124 had 68, all that play needs, and stopped at "cannot read main". */
 #define O2N_LAUNCHER_HEAP (80ULL << 20)
 #define O2N_HEAP_ALIGN 0x200000ULL
 

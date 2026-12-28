@@ -109,6 +109,46 @@ static uint32_t g_deferred;
 
 /* --- deko3d's address space ---------------------------------------------------- */
 
+/* gpu_guard: Zelda's drawing now and then reads an address above everything
+   mapped (three stops in a page fault of queue 1, 0x6c316d000, 0x6ceab9000 and
+   0x7141f3000, with the highest address in use at 0x68a370000 or below). What
+   works the address out is not known. A sparse range there reads 0 instead.
+   In pieces, so that one the driver refuses leaves the others. */
+#define GUARD_FROM 0x6a0000000ull
+#define GUARD_PIECE 0x20000000ull
+#define GUARD_PIECES 8u
+#define GUARD_ROOM_KIB 8192u /* driver memory left alone: textures need theirs */
+static bool g_guard;
+
+void o2n_nvn_set_guard(bool on)
+{
+    g_guard = on;
+}
+
+static void guard_make(NvAddressSpace *as)
+{
+    uint32_t before[4] = {0}, after[4] = {0}, err = 0, made = 0;
+    Result last = 0;
+    const bool known = o2n_nv_status(before, &err) == 0;
+    for (uint32_t i = 0; i < GUARD_PIECES; i++) {
+        if (known && (o2n_nv_status(after, &err) != 0 || after[0] >> 10 < GUARD_ROOM_KIB)) {
+            break;
+        }
+        const Result rc = nvAddressSpaceAllocFixed(as, true, GUARD_PIECE,
+                                                   GUARD_FROM + i * GUARD_PIECE);
+        if (R_SUCCEEDED(rc)) {
+            made++;
+        } else {
+            last = rc;
+        }
+    }
+    (void)o2n_nv_status(after, &err);
+    O2N_INFO("NVN: gpu_guard: %u of %u pieces of 0x%lx bytes from 0x%lx read 0 (last refusal 0x%x); "
+             "GPU driver memory free %u -> %u KiB",
+             made, GUARD_PIECES, (unsigned long)GUARD_PIECE, (unsigned long)GUARD_FROM, last,
+             before[0] >> 10, after[0] >> 10);
+}
+
 static NvAddressSpace *dev_as(void)
 {
     if (g_as_checked) {
@@ -134,6 +174,9 @@ static NvAddressSpace *dev_as(void)
               (unsigned long)reg[0].offset, (unsigned long)reg[1].pages,
               (unsigned)reg[1].page_size, (unsigned long)reg[1].offset);
     g_as = as;
+    if (g_guard) {
+        guard_make(as);
+    }
     return as;
 }
 

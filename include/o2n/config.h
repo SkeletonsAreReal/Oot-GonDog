@@ -32,13 +32,15 @@
 #define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 4)
 /* Option sets (game.ini "option" lines): how many, and the longest name and
    label (bytes with the terminator). */
-#define O2N_OPTION_MAX 64
+#define O2N_OPTION_MAX 80
 /* gpu_skip: the most shader keys of all its lines, option rows included. */
 #define O2N_SKIP_KEYS 128
 /* The in-game menu (o2n/livemenu.h). */
 #define O2N_LIVE_MAX 48
 #define O2N_QUALITY_MAX 6
-#define O2N_MENU_ROWS 8
+#define O2N_MENU_ROWS 12
+#define O2N_MOD_MAX 8
+#define O2N_MOD_NAME_MAX 32
 #define O2N_OPTION_NAME_MAX 16
 #define O2N_OPTION_LABEL_MAX 64
 #define O2N_OPTION_NOTE_MAX 96
@@ -559,6 +561,22 @@ typedef struct {
     uint8_t opt[O2N_MENU_ROWS];
     uint32_t n;
 } O2nQuality;
+/* menu = <title> <group> ...: a part of the in-game menu and its rows, in
+   order (a group: an option's name up to the colon). The mod rows stay last;
+   rows no line names follow the others. */
+#define O2N_MENU_PART_MAX 4
+typedef struct {
+    char title[24];
+    char group[O2N_MENU_ROWS][O2N_OPTION_NAME_MAX];
+    uint32_t n;
+} O2nMenuPart;
+/* mod = @<option> <pack>: while the option is on at boot, the files of
+   mods/<pack>.pack replace the game's (o2n/romfs.h O2N_MODF_MAGIC). The
+   groups of these options are menu rows of their own, for the next start. */
+typedef struct {
+    uint8_t opt; /* index + 1 */
+    char pack[O2N_MOD_NAME_MAX];
+} O2nMod;
 
 typedef struct {
     uint64_t title_id; /* the installed title that boots this folder */
@@ -654,6 +672,35 @@ typedef struct {
        shaders used of late, with a margin, not that of its largest count, so
        that more draws share a batch (nvn_dk.c, mr_room). */
     bool mesh_learn_room;
+    /* gpu_guard = off | on (off): 4 GiB of GPU addresses above those in use are
+       a sparse range: a stray read there gives 0 instead of stopping the
+       GPU's channel, and the game with it (nvn_vpool.c guard_make). */
+    bool gpu_guard;
+    /* cpu_mhz = 0 | 1020..1785 (0): the CPU clock the runtime asks for while
+       the game is in focus, without a clock tool; 1785 is the console's own
+       top rate. 0 leaves it to the system (nvn_dk.c o2n_nvn_clocks_keep). */
+    uint32_t cpu_mhz;
+    /* gpu_mhz = 0 | 460 | 614 (0): the same for the GPU. 614.4 MHz is what a
+       clock tool gives without a charger; the console's own top in handheld
+       mode is 460.8, docked 768, which stays. */
+    uint32_t gpu_mhz;
+    /* gpu_mhz_docked = 0 | 768 | 921 (0): the GPU clock asked for in the dock
+       in place of gpu_mhz, which comes back when the console leaves it. 921.6
+       is above the console's own docked 768. 0: gpu_mhz in both. */
+    uint32_t gpu_mhz_docked;
+    /* gpu_tune = off | on (off): gpu_mesh_hidden and gpu_mesh_light are tried
+       on and off in short turns while the game runs, and the faster way stays
+       (o2n/gputune.h); their own values say how they start. */
+    bool gpu_tune;
+    /* gpu_queue_prio = off | high | tune (off): the GPU channel of the game's
+       second queue (its async compute) gets the driver's high priority, for
+       longer turns on the GPU; tune: gpu_tune tries it too, by the time from
+       one frame's end on the GPU to the next (0, 1, 2). */
+    uint32_t gpu_queue_prio;
+    /* gpu_mesh_bench = off | on (off): at the start, times mesh-like compute
+       workgroups on the GPU, one kind of work at a time (nvn_bench.c); log
+       lines only. */
+    bool gpu_mesh_bench;
     /* shader_code_ahead = off | half | on (default on): the next shader code
        block is made at a present, from the GPU arena's room, so that a
        scene's burst of shader loads finds it made (nvn_dk.c code_ahead,
@@ -667,6 +714,11 @@ typedef struct {
        before the block made the way that waits for memory (EVT218: 2 and 3 s).
        A bad value sets mem_bad_line. */
     bool shader_code_small;
+    /* shader_code_keep_mib = 0 | 32..256 (default 0): once the shader code
+       blocks hold this much, code nothing used for O2N_CODE_OLD presents makes
+       room for new code, and is read again if it is used (nvn_dk.c sh_use,
+       code_make_room). A bad value sets mem_bad_line. */
+    uint32_t shader_code_keep_mib;
     /* gpu_queue_scratch_kib = 0 | 8..128 (default 0): the first queue's GPU
        scratch per warp, at most this many KiB (x 256 warps: 2 to 32 MiB of
        the GPU arena); 0 gives it what the pack's largest graphics module
@@ -1301,6 +1353,17 @@ typedef struct {
        the old limits (o2n/cardwhen.h). 0: ahead of need, at any time. An
        invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_below_mib;
+    /* memory_pack_keep = <MiB>, 0 or 96..256 (0): what bursts and the card's
+       copies keep free while the game runs, instead of 256 to 384 MiB, and
+       chunks that keep coming back are left longer each time
+       (o2n/packpolicy.h). A map that found no memory goes by the old limits. An
+       invalid line sets memory_warp_bad_line. */
+    uint32_t memory_pack_keep_mib;
+    /* memory_pack_core3 = on | off (off): the reading and compressing of the
+       memory passes prefers the console's core 3, idle for more than half of
+       a frame, to the cores of the game (reclaim.c RECLAIM_CORE3). An invalid
+       line sets memory_warp_bad_line. */
+    bool memory_pack_core3;
     /* memory_pack_card_piece_kib = <KiB>, 0 or 64..2048 in steps of 64 (512):
        a write of that file goes in pieces of this size, and before each piece
        after the first it waits while the SD card's reads are in flight, 25 ms
@@ -1322,6 +1385,16 @@ typedef struct {
        all others (o2n/packstore.h). An invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_layout, memory_pack_card_read, memory_pack_card_readahead;
     bool memory_pack_card_warm;
+    /* memory_pack_card_gather = on | off (default off): a range that comes
+       back whole (a GPU map) reads its chunks' store pages in single reads
+       where they lie next to each other on the card (pack.c o2n_pack_gather).
+       A bad value sets memory_warp_bad_line. */
+    bool memory_pack_card_gather;
+    /* memory_pack_card_near = on | off (default off): a chunk read from the
+       card brings the next ones of the game's memory along when they lie next
+       to it there; it rests while few of them are used (o2n/packpolicy.h
+       O2nNear). A bad value sets memory_warp_bad_line. */
+    bool memory_pack_card_near;
     /* log_write_ms = <ms>, 0..30000 (2000), and log_sync_ms = <ms>, 0..120000
        (5000): the log's lines gather in memory and go to the card in one write
        every log_write_ms (at once with 64 KiB waiting), with an fsync every
@@ -1337,6 +1410,9 @@ typedef struct {
        live texture uses go, so that their memory can be packed (nvn_dk.c
        win_reap). An invalid line sets memory_warp_bad_line. */
     bool memory_pack_pools;
+    /* memory_pack_parts = on|off (off): the same for the pools gpu_pool_parts
+       takes apart. Needs memory_pack_pools. */
+    bool memory_pack_parts;
     uint32_t memory_oom_wait_s;
     uint32_t memory_warp_bad_line;
     /* memory_game_budget_mib = <MiB>, 0 or 512..16384 (0, EVT173): the free
@@ -1426,7 +1502,11 @@ typedef struct {
     uint32_t live_n;
     O2nQuality quality[O2N_QUALITY_MAX];
     uint32_t quality_n;
-    uint32_t menu_bad_line; /* a bad live or quality line; the boot refuses */
+    O2nMenuPart menu_part[O2N_MENU_PART_MAX];
+    uint32_t menu_part_n;
+    O2nMod mod[O2N_MOD_MAX];
+    uint32_t mod_n;
+    uint32_t menu_bad_line; /* a bad live, quality or mod line; the boot refuses */
     /* gpu_mesh_thin = <n> <key> ... (lines add up, at most 64 keys; n from 2
        to 255): the listed mesh shaders draw one of every n of their mesh
        workgroups (o2n/gfx.h o2n_nvn_set_mesh_thin). A bad line sets

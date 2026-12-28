@@ -31,6 +31,8 @@
 #include <unistd.h>
 
 #include "nvn_priv.h"
+#include "o2n/halfpix.h"
+#include "o2n/gputune.h"
 #include "o2n/modeprof.h"
 #include "o2n/rpace.h"
 #include "o2n/arena.h"
@@ -54,6 +56,8 @@
 #include "o2n/dither.h"
 #include "o2n/gfx.h"
 #include "o2n/loader.h"
+#include "menuart_bin.h"
+#include "o2n/menuart.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
 #include "o2n/reclaim.h"
@@ -1023,7 +1027,7 @@ Result __wrap_nvioctlChannel_KickoffPb(u32 fd, nvioctl_gpfifo_entry *entries, u3
    each: 192 KiB more a queue of the GPU driver's memory, outside the
    game's heap). */
 #define GPFIFO_GAME 0x8000u
-static uint32_t g_gpfifo_want, g_gpfifo_made;
+static uint32_t g_gpfifo_want, g_gpfifo_made, g_gpfifo_fd;
 static Result g_gpfifo_rc; /* the driver's answer to the first larger ring it refused */
 
 Result __real_nvioctlChannel_AllocGpfifoEx2(u32 fd, u32 num_entries, u32 flags, u32 unk0,
@@ -1034,6 +1038,7 @@ Result __wrap_nvioctlChannel_AllocGpfifoEx2(u32 fd, u32 num_entries, u32 flags, 
                                             nvioctl_fence *fence_out)
 {
     g_gpfifo_rc = 0;
+    g_gpfifo_fd = fd;
     for (u32 n = g_gpfifo_want; n > num_entries; n >>= 1) {
         Result rc =
             __real_nvioctlChannel_AllocGpfifoEx2(fd, n, flags, unk0, unk1, unk2, unk3, fence_out);
@@ -1048,6 +1053,39 @@ Result __wrap_nvioctlChannel_AllocGpfifoEx2(u32 fd, u32 num_entries, u32 flags, 
     g_gpfifo_made = num_entries;
     return __real_nvioctlChannel_AllocGpfifoEx2(fd, num_entries, flags, unk0, unk1, unk2, unk3,
                                                 fence_out);
+}
+
+/* gpu_queue_prio (o2n/config.h): the channel of the game's second queue, and
+   whether it has the high priority now. libnx sets a channel's priority the
+   same way, on the finished channel; a call the driver refuses is the last. */
+static uint32_t g_qp_mode, g_qp_fd;
+static bool g_qp_live, g_qp_high, g_qp_bad;
+
+void o2n_nvn_set_queue_prio(uint32_t mode)
+{
+    g_qp_mode = mode;
+}
+
+static void qp_set(bool high)
+{
+    if (!g_qp_live || g_qp_bad || high == g_qp_high) {
+        return;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    const Result rc = nvioctlChannel_SetPriority(g_qp_fd, high ? NvChannelPriority_High
+                                                               : NvChannelPriority_Medium);
+    static uint32_t said;
+    if (R_FAILED(rc)) {
+        g_qp_bad = true;
+        O2N_ERR("NVN: gpu_queue_prio: the driver refused queue 2's priority (0x%x): it stays", rc);
+        return;
+    }
+    g_qp_high = high;
+    if (said++ < 8) {
+        O2N_INFO("NVN: gpu_queue_prio: queue 2 has %s priority (the call took %lu us)",
+                 high ? "high" : "medium",
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000));
+    }
 }
 
 /* libnx gathers a channel's submission entries and hands them to the driver
@@ -1770,6 +1808,51 @@ static bool code_quick(uint32_t need)
     return false;
 }
 
+/* shader_code_keep_mib (o2n/codeblk.h), 0 off. g_code_at: where the last
+   code_alloc put its code. g_code_recycled: some code went over older code. */
+static uint64_t g_presents_seen; /* defined again below (pass_present) */
+static uint32_t g_code_keep;
+static O2nCodeRoom g_code_room;
+static struct {
+    uint32_t blk, off, len;
+} g_code_at;
+static bool g_code_recycled;
+/* Only load_shader's code goes over older code: the runtime's own programs are
+   bound without sh_use, so nothing would send the invalidation for them. */
+static bool g_code_may_reuse;
+static uint64_t g_code_outs, g_code_out_bytes, g_code_backs, g_code_back_ticks, g_code_scans;
+static uint64_t code_make_room(uint32_t size);
+
+void o2n_nvn_set_code_keep(uint32_t mib)
+{
+    g_code_keep = mib << 20;
+}
+
+static uint64_t code_bytes(void)
+{
+    uint64_t all = g_code_spare ? CODE_BLOCK : 0;
+    for (uint32_t i = 0; i < g_ncode; i++) {
+        all += g_code_size[i];
+    }
+    return all;
+}
+
+static bool code_from_room(uint32_t size, DkMemBlock *mb, uint32_t *off)
+{
+    uint32_t b, at;
+    if (!o2n_code_room_take(&g_code_room, size, &b, &at)) {
+        return false;
+    }
+    *mb = g_code[b];
+    *off = at;
+    g_code_at.blk = b;
+    g_code_at.off = at;
+    g_code_at.len = size;
+    g_code_recycled = true; /* sh_use: the instruction caches go before it runs */
+    g_code_gen++;
+    return true;
+}
+
 static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
 {
     size = (size + DK_SHADER_CODE_ALIGNMENT - 1) & ~(DK_SHADER_CODE_ALIGNMENT - 1);
@@ -1778,6 +1861,16 @@ static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
         return false;
     }
     int32_t b = g_code_cur;
+    if (g_code_keep && g_code_may_reuse) {
+        if (code_from_room(size, mb, off)) {
+            return true;
+        }
+        if ((b < 0 || g_code_used[b] + need > g_code_size[b]) && !g_code_spare &&
+            code_bytes() + CODE_BLOCK > g_code_keep && code_make_room(size) &&
+            code_from_room(size, mb, off)) {
+            return true;
+        }
+    }
     if (b < 0 || g_code_used[b] + need > g_code_size[b]) {
         if (g_ncode == CODE_ARENAS) {
             ONCE("NVN: shader code memory full (%u blocks)", CODE_ARENAS);
@@ -1819,6 +1912,9 @@ static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
     }
     *mb = g_code[b];
     *off = g_code_used[b];
+    g_code_at.blk = (uint32_t)b;
+    g_code_at.off = g_code_used[b];
+    g_code_at.len = size;
     g_code_used[b] += size;
     g_code_gen++; /* the caller writes the code before anything else is recorded */
     return true;
@@ -1848,6 +1944,9 @@ static void code_ahead(void)
     const int32_t b = g_code_cur;
     if (b < 0 || g_ncode + 1 >= CODE_ARENAS) {
         return;
+    }
+    if (g_code_keep && !g_code_spare && code_bytes() + CODE_BLOCK > g_code_keep) {
+        return; /* code not used for long makes the room (code_make_room) */
     }
     if (g_code_ahead_skip && !g_code_spare) {
         g_code_ahead_skip--;
@@ -2092,7 +2191,7 @@ static uint32_t g_loaded_n;
 static uint32_t g_pf_ents = 512u;
 static uint32_t g_pf_bytes = 8u << 20;
 /* With shader_prefetch_mib, a read is left out unless the runtime's heap
-   (O2N_LAUNCHER_HEAP, 80 MiB) keeps this much free after it. */
+   (O2N_LAUNCHER_HEAP) keeps this much free after it. */
 #define PF_HEAP_SPARE (12ull << 20)
 
 static bool pf_heap_room(uint32_t size)
@@ -3028,9 +3127,19 @@ static void sh_table_reset(void)
     g_sh_table_n = 0;
 }
 
+/* Passes with half the pixels across (half_set): the profile has a choice for
+   them, so shaders load ready for them; how many of each kind (O2N_HALFPIX_*). */
+static bool g_half_can;
+static uint32_t g_half_sh[4];
+void o2nCmdBufSetMethod3D(DkCmdBuf obj, uint32_t method, uint32_t value);
+
+/* sh_use reads a shader's code again: load_shader makes a record of its own,
+   which the table does not get. */
+static bool g_sh_again;
+
 static NvnShader *load_shader(uint64_t key)
 {
-    NvnShader *kept = sh_kept(key);
+    NvnShader *kept = g_sh_again ? NULL : sh_kept(key);
     if (kept) {
         g_ld_reused++;
         return kept;
@@ -3149,14 +3258,36 @@ static NvnShader *load_shader(uint64_t key)
         g_shrec_bytes += sizeof(*s) + pe->nc2tex * sizeof(NvnC2Tex);
     }
     DkMemBlock mb;
-    uint32_t off;
-    if (!s || !code_alloc(dh->code_size, &mb, &off)) {
+    uint32_t off, code_n = dh->code_size;
+    /* g_half_can: the pixel shaders ready for passes of half the pixels. */
+    uint8_t *half = NULL;
+    uint8_t halfpix = O2N_HALFPIX_NONE;
+    const uint32_t code_at = ph[1] + 0x50u; /* after the hardware header */
+    if (s && g_half_can && pe->dk_stage == DkStage_Fragment && code_at < code_n &&
+        (half = heap_or_arena(16, code_n + O2N_HALFPIX_MORE))) {
+        uint32_t cn = code_n - code_at;
+        memcpy(half, buf + hdr + dh->control_size, code_n);
+        halfpix = (uint8_t)o2n_halfpix(half + code_at, &cn);
+        code_n = code_at + cn;
+        if (halfpix == O2N_HALFPIX_SAMPLE) {
+            buf[hdr + dh->programs_offset + 27] = 1; /* dksh.h: per_sample_invocation */
+        }
+        g_half_sh[halfpix]++;
+    }
+    g_code_may_reuse = true;
+    const bool placed = s && code_alloc(code_n, &mb, &off);
+    g_code_may_reuse = false;
+    if (!placed) {
+        dk_free(NULL, half);
         free(s);
         dk_free(NULL, buf);
         return NULL;
     }
     const uint64_t i0 = armGetSystemTick();
-    memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off, buf + hdr + dh->control_size, dh->code_size);
+    memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off,
+           half ? half : buf + hdr + dh->control_size, code_n);
+    dk_free(NULL, half);
+    s->halfpix = halfpix;
     DkShaderMaker sm;
     dkShaderMakerDefaults(&sm, mb, off);
     sm.control = buf + hdr;
@@ -3170,6 +3301,10 @@ static NvnShader *load_shader(uint64_t key)
         return NULL;
     }
     s->dk_stage = pe->dk_stage;
+    s->code_blk = g_code_at.blk;
+    s->code_off = g_code_at.off;
+    s->code_len = g_code_at.len;
+    s->used_at = g_presents_seen;
     s->scratch = scratch;
     s->gprs = ph[2] > 255u ? 255u : (uint8_t)ph[2];
     s->code_size = dh->code_size;
@@ -3244,8 +3379,10 @@ static NvnShader *load_shader(uint64_t key)
         g_shaders_fix++;
     }
     const uint64_t n0 = armGetSystemTick();
-    note_loaded(key, part);
-    sh_keep(s);
+    if (!g_sh_again) {
+        note_loaded(key, part);
+        sh_keep(s);
+    }
     const uint64_t n1 = armGetSystemTick();
     g_ldp.note_ticks += n1 - n0;
     g_ldp.fresh++;
@@ -3261,6 +3398,106 @@ static NvnShader *load_shader(uint64_t key)
                  g_shaders_scratch, g_gfx_scratch_max, g_cs_scratch_max, g_queue_scratch);
     }
     return s;
+}
+
+/* Every bind of a shader of the pack goes through here (cb: the queue's own
+   command buffer it is bound in, NULL in a mesh batch's, whose mb_close sends
+   the invalidation first): notes the use, and brings its code back if that
+   made room for another's (shader_code_keep_mib). The record stays where it
+   is, so programs, mesh pairs and the geometry fold keep their pointers.
+   Service thread. */
+static const DkShader *sh_use(NvnQueueHost *q, DkCmdBuf cb, const NvnShader *cs)
+{
+    NvnShader *s = (NvnShader *)(uintptr_t)cs;
+    if (!g_code_keep) {
+        return &s->shader;
+    }
+    s->used_at = g_presents_seen;
+    if (s->gone) {
+        const uint64_t t0 = armGetSystemTick();
+        NvnShader *n = NULL;
+        g_sh_again = true;
+        for (uint32_t i = 0; i < 3 && !n; i++) {
+            n = load_shader(s->key);
+        }
+        g_sh_again = false;
+        if (n) {
+            s->shader = n->shader;
+            s->code_blk = n->code_blk;
+            s->code_off = n->code_off;
+            s->code_len = n->code_len;
+            s->gone = 0;
+            free(n);
+            g_code_backs++;
+        } else {
+            O2N_ERR("NVN: shader %016lx: its code did not come back from the pack "
+                    "(shader_code_keep_mib)",
+                    (unsigned long)s->key);
+        }
+        g_code_back_ticks += armGetSystemTick() - t0;
+    }
+    /* Code over older code: what the queue may have cached goes first (each
+       time in another queue's buffer, whose state is not kept here). */
+    if (g_code_recycled && cb && (cb != q->cb || q->code_gen != g_code_gen)) {
+        dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
+        if (cb == q->cb) {
+            q->code_gen = g_code_gen;
+        }
+    }
+    return &s->shader;
+}
+
+/* The shaders of what a queue has bound are in use, whenever they were bound. */
+static void code_mark_prog(uint32_t slot)
+{
+    NvnProgHost *p = nvn_prog_host(slot);
+    if (!p || p->state != 1) {
+        return;
+    }
+    for (uint32_t i = 0; i < p->n && i < NVN_STAGES; i++) {
+        if (p->sh[i]) {
+            p->sh[i]->used_at = g_presents_seen;
+        }
+    }
+    if (p->mesh_vs) {
+        p->mesh_vs->used_at = g_presents_seen;
+    }
+}
+
+/* Room for size bytes of code: what was not used for longest goes, down to
+   O2N_CODE_OLD presents, until there are O2N_CODE_ROOM_GOAL more. The GPU ended
+   the frames that used it long ago. Only shaders of the table (the runtime's
+   own programs have no record). Returns the bytes of room made. */
+static uint64_t code_make_room(uint32_t size)
+{
+    const uint64_t goal = size > O2N_CODE_ROOM_GOAL ? size : O2N_CODE_ROOM_GOAL;
+    uint64_t made = 0;
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        const NvnQueueHost *q = &g_nvn.queues[i];
+        if (!q->used) {
+            continue;
+        }
+        code_mark_prog(q->rs.cprog);
+        code_mark_prog(q->rs.mprog);
+        for (uint32_t st = 0; st < DkStage_MaxGraphics; st++) {
+            code_mark_prog(q->rs.gprog[st]);
+        }
+    }
+    g_code_scans++;
+    for (uint64_t age = O2N_CODE_OLD * 16u; age >= O2N_CODE_OLD && made < goal; age /= 2) {
+        for (uint32_t i = 0; i < SH_TABLE && made < goal; i++) {
+            NvnShader *s = g_sh_table[i];
+            if (!s || s->gone || !s->code_len || s->used_at + age > g_presents_seen) {
+                continue;
+            }
+            s->gone = 1;
+            o2n_code_room_put(&g_code_room, s->code_blk, s->code_off, s->code_len);
+            made += s->code_len;
+            g_code_outs++;
+            g_code_out_bytes += s->code_len;
+        }
+    }
+    return made;
 }
 
 /* NVN stage -> deko3d stage. */
@@ -3827,6 +4064,17 @@ static bool prog_load(NvnProgHost *p)
 /* --- device and memory blocks ------------------------------------------------------ */
 
 static DkMemBlock g_support, g_dummy_mem;
+static uint32_t g_lean; /* O2N_LEAN_AT's word, kept for when the block is made */
+
+void o2n_nvn_set_lean(uint32_t bits)
+{
+    __atomic_store_n(&g_lean, bits, __ATOMIC_RELEASE);
+    if (g_support) {
+        volatile uint32_t *p = dkMemBlockGetCpuAddr(g_support);
+        p[O2N_LEAN_AT / 4u] = bits;
+        __asm__ volatile("dsb sy");
+    }
+}
 
 /* The driver's constant bank 0 (c0): the words of it translated shaders read,
    at the offsets GLSLC uses. Each stage's storage buffer table, 16 rows of
@@ -4339,6 +4587,10 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
         memcpy(p + 0x90, vp, 16);
         float sz[4] = {SC_WIDTH, SC_HEIGHT, 1.0f, 0.0f};
         memcpy(p + 0xA0, sz, 16);
+        const float whole = 1.0f;
+        memcpy(p + O2N_HALFPIX_AT, &whole, 4);
+        const uint32_t lean = __atomic_load_n(&g_lean, __ATOMIC_ACQUIRE);
+        memcpy(p + O2N_LEAN_AT, &lean, 4);
     }
     /* Bank 0 (c0_stage): the compute ring, zeroed (the graphics blocks are
        the queues', queue_init). */
@@ -5648,6 +5900,7 @@ static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint
         }
     }
     const uint64_t m0 = armGetSystemTick();
+    o2n_pack_gather(addr, size);
     if (quick) {
         /* Without the failure record (o2n_commit_range keeps the first
            failed map for the crash report): if another thread took the
@@ -6182,8 +6435,10 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     uint64_t w0 = off >> NVN_RANGE_SHIFT, w1 = (off + size - 1) >> NVN_RANGE_SHIFT;
     NvnRange *e = h->win[w0];
     if (e && e->lo <= off && off + size <= e->hi) {
-        e->pinned |= !tex; /* a window a buffer or game address uses (win_census) */
         e->dying = false;  /* queued to go (win_reap): fine_reap passes it over */
+        if (!tex) {        /* a window a buffer or game address uses (win_census) */
+            __atomic_store_n(&e->pinned, true, __ATOMIC_RELEASE);
+        }
         return e;
     }
     for (e = h->ranges; e; e = e->next) {
@@ -6862,6 +7117,61 @@ static void own_log(uint64_t addr)
     }
 }
 
+/* The runtime's own blocks by the place that makes them, the largest first (the
+   GPU arena's memory, but for deko3d's own); a block destroyed since counts too.
+   Supervisor thread; a torn read only skews one line. */
+static void own_sites_log(void)
+{
+    enum { SITES = 48, TOLD = 16 };
+    static struct {
+        uint64_t ra, size;
+        uint32_t n;
+    } s[SITES];
+    uint32_t ns = 0;
+    const uint32_t made = __atomic_load_n(&g_own_n, __ATOMIC_RELAXED);
+    const uint32_t top = made < OWN_N ? made : OWN_N;
+    for (uint32_t j = 0; j < top; j++) {
+        uint32_t k = 0;
+        while (k < ns && s[k].ra != g_own[j].ra) {
+            k++;
+        }
+        if (k == ns) {
+            if (ns == SITES) {
+                continue;
+            }
+            s[ns].ra = g_own[j].ra;
+            s[ns].size = s[ns].n = 0;
+            ns++;
+        }
+        s[k].size += g_own[j].size;
+        s[k].n++;
+    }
+    char out[900];
+    size_t at = 0;
+    for (uint32_t i = 0; i < TOLD && at < sizeof(out); i++) {
+        uint32_t b = SITES;
+        for (uint32_t k = 0; k < ns; k++) {
+            if (s[k].size && (b == SITES || s[k].size > s[b].size)) {
+                b = k;
+            }
+        }
+        if (b == SITES || s[b].size < (1u << 20)) {
+            break;
+        }
+        char where[48];
+        o2n_gate_describe(s[b].ra, where, sizeof(where));
+        const int w = snprintf(out + at, sizeof(out) - at, "%s%s %lu KiB in %u", at ? ", " : "",
+                               where, (unsigned long)(s[b].size >> 10), s[b].n);
+        if (w < 0) {
+            break;
+        }
+        at += (size_t)w;
+        s[b].size = 0;
+    }
+    O2N_INFO_LONG("memory: the runtime's own GPU blocks so far by the place that makes them: %s",
+                  at ? out : "none of 1 MiB");
+}
+
 static void space_note_at(uint32_t what, uint32_t slot, uint64_t gpu, uint64_t size, uint64_t ra,
                           bool gone)
 {
@@ -7318,6 +7628,13 @@ static bool fine_free(uint32_t slot, NvnPoolHost *h, NvnRange *e)
     } else {
         g_win_gone++;
         g_win_gone_bytes += size;
+        /* A game thread may have read it from the window index just before. */
+        static NvnRange *late[256];
+        static uint32_t at;
+        NvnRange *old = late[at];
+        late[at] = e;
+        at = (at + 1u) % 256u;
+        e = old;
     }
     free(e);
     return true;
@@ -7496,10 +7813,13 @@ static void win_census_tick(void)
  * block made again. Their memory is NOT given back, the game may have loaded
  * the next texture's data in it: packing takes it as any cold chunk
  * (o2n_nvn_pool_spans_pack). Never one a buffer or game address was given in
- * (pinned), and none of a pool whose made-up address the game has
- * (gpu_pool_parts): it works out addresses in it that the runtime never
- * sees, and prueba71, which let 90 MiB of such windows go, stopped with a GPU
- * page fault (logs77). Under WIN_REAP_SHORT free, as while a new area loads
+ * (pinned). A pool whose made-up address the game has (gpu_pool_parts) only
+ * with memory_pack_parts, and there they must be idle for longer: without it
+ * its dead windows only grow (0 to 132 MiB in 43 minutes, logs103). prueba71,
+ * which let them go, stopped with a GPU page fault (logs77), but at an address
+ * above everything ever mapped with nothing let go near it, and prueba87 and
+ * 109 stopped at the same kind of address without letting any go: gpu_guard
+ * answers those reads now. Under WIN_REAP_SHORT free, as while a new area loads
  * over the last one's textures, they go sooner and more at once.
  * Service thread. */
 #define WIN_REAP_PRESENTS 30u
@@ -7510,7 +7830,16 @@ static void win_census_tick(void)
 #define WIN_REAP_SHORT_PRESENTS 4u
 #define WIN_REAP_SHORT_MAX 16u
 #define WIN_SHORT_IDLE 12u
+#define WIN_IDLE_PARTS 900u
+#define WIN_SHORT_IDLE_PARTS 240u
 static bool g_pack_pools;
+static bool g_pack_parts;
+static uint64_t g_parts_gone;
+
+void o2n_nvn_pack_parts_on(bool on)
+{
+    g_pack_parts = on;
+}
 
 bool o2n_nvn_pack_pools(void)
 {
@@ -7542,15 +7871,18 @@ static void win_reap(void)
     uint32_t n = 0;
     for (uint32_t s = 1, top = nvn_pools_top(); s <= top && n < max; s++) {
         NvnPoolHost *h = &g_nvn.pools[s - 1];
-        if (!h->used || !h->cpu || !h->ranges || h->mb || h->gpu == NVN_SHADER_POOL_GPU(s) ||
+        const bool parts = h->gpu == NVN_SHADER_POOL_GPU(s);
+        if (!h->used || !h->cpu || !h->ranges || h->mb || (parts && !(g_pack_parts && h->parts)) ||
             !o2n_commit_inside(c, (uint64_t)(uintptr_t)h->cpu)) {
             continue;
         }
         for (NvnRange *e = h->ranges; e && n < max; e = e->next) {
             if (!e->fine && !e->share && !e->texrefs && !e->pinned && !e->dying && !e->stuck &&
-                g_bk_presents - e->idle_at >= idle) {
+                g_bk_presents - e->idle_at >=
+                    (!parts ? idle : brief ? WIN_SHORT_IDLE_PARTS : WIN_IDLE_PARTS)) {
                 block_queue(s, e);
                 n += e->dying;
+                g_parts_gone += parts && e->dying;
             }
         }
     }
@@ -8304,6 +8636,7 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
         fin_keep(slot);
         h->mb = NULL;
         h->gpu = 0;
+        __atomic_store_n(&h->parts, false, __ATOMIC_RELEASE);
         __atomic_store_n(&h->state, 0, __ATOMIC_RELEASE);
         o2n_nvn_gmem_changed(slot);
         return 0;
@@ -8317,6 +8650,7 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
     bool parts = g_pool_parts && h->cpu && h->size >= g_pool_parts && !h->alias &&
                  !(h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL | NVN_POOL_CPU_NO_ACCESS)) &&
                  o2n_commit_inside(&g_o2n_commit, (uint64_t)(uintptr_t)h->cpu);
+    __atomic_store_n(&h->parts, parts, __ATOMIC_RELEASE);
     if (parts) {
         h->flags |= NVN_POOL_SHADER_CODE;
         g_pool_parts_n++;
@@ -8547,9 +8881,11 @@ static void nv_mem_log(void)
     }
     if (g_pack_pools) {
         O2N_INFO("memory: memory_pack_pools: %lu window blocks without a live texture gone so far "
-                 "(%lu MiB, theirs to pack); %lu chunks not packed, a GPU block being made there",
+                 "(%lu MiB, theirs to pack); %lu chunks not packed, a GPU block being made there; "
+                 "%lu queued from pools in parts (memory_pack_parts %s)",
                  (unsigned long)g_win_gone, (unsigned long)(g_win_gone_bytes >> 20),
-                 (unsigned long)__atomic_load_n(&g_pack_pend_hits, __ATOMIC_RELAXED));
+                 (unsigned long)__atomic_load_n(&g_pack_pend_hits, __ATOMIC_RELAXED),
+                 (unsigned long)g_parts_gone, g_pack_parts ? "on" : "off");
     }
     if (g_map_quick) {
         O2N_INFO("memory: GPU driver memory %s; %lu GPU memory blocks made; %u small GPU maps "
@@ -8673,6 +9009,241 @@ static void target_size(const RecTarget *t, uint32_t *w, uint32_t *h)
     if ((bw > 1 || bh > 1) && vbw == 1 && vbh == 1) {
         *w = (*w + bw - 1) / bw;
         *h = (*h + bh - 1) / bh;
+    }
+}
+
+/* --- half the pixels across (the menu's resolution row) -----------------------
+ *
+ * A scene pass is drawn as if its targets were half as wide with two samples
+ * a pixel. The GPU keeps such a target like a plain one of the whole width,
+ * samples 0 and 1 of a pixel side by side, so with the samples put at the
+ * middles of the two pixels they stand for, depth and edges come out as in
+ * the whole pass and only the pixel shaders run half as often. (The way of
+ * Ounce2NX-Boost's fast_half.) The shaders read their position through a word
+ * of the support buffer (o2n/halfpix.h), so one build does for both.
+ *
+ * Zelda's colour pass draws only where the depth equals the depth pass's, to
+ * the last bit: all passes of a frame go one way (g_half_now changes at a
+ * present). */
+#define MULTISAMPLE_MODE 0x574u /* 3D engine: 0 one sample, 1 two (2 x 1) */
+#define HALF_MIN_W 384u
+#define HALF_MAX_W 800u         /* the 3D's own passes; the picture's are 1024 wide */
+#define HALF_FULL_W 1024u       /* the 3D at its whole size */
+#define HALF_COLOR_WIDTH 0x202u /* 3D engine: colour target 0's width */
+#define HALF_DEPTH_WIDTH 0x48au
+static bool g_half_want; /* set by the menu, read at a present */
+static uint32_t g_hp_want; /* gpu_hide_pieces from the next present on */
+static bool g_half_now;
+static bool g_half_full; /* set by the menu, taken with g_half_now */
+static uint32_t g_half_max = HALF_MAX_W;
+static uint64_t g_half_draws, g_half_whole, g_half_sets, g_half_odd;
+static uint32_t g_half_frames;
+static uint32_t g_half_off[256]; /* what set the GPU back, by command */
+
+void o2n_nvn_half_can(void)
+{
+    g_half_can = true;
+}
+
+void o2n_nvn_set_half(bool on, bool full)
+{
+    __atomic_store_n(&g_half_full, full, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_half_want, on && g_half_can, __ATOMIC_RELEASE);
+}
+
+static void half_present(void)
+{
+    if (!g_half_can) {
+        return;
+    }
+    const bool want = __atomic_load_n(&g_half_want, __ATOMIC_ACQUIRE);
+    g_half_frames += g_half_now;
+    if (g_half_frames && (g_half_frames >= 600u || (g_half_now && !want && g_half_frames >= 60u))) {
+        O2N_INFO("NVN: half the pixels: in %u frames %lu draws a frame so and %lu whole in the same "
+                 "passes (%lu for their shader), %lu changes a frame; pixel shaders loaded: %u "
+                 "as they are, %u by the position, %u once a sample, %u not known",
+                 g_half_frames, (unsigned long)(g_half_draws / g_half_frames),
+                 (unsigned long)(g_half_whole / g_half_frames),
+                 (unsigned long)(g_half_odd / g_half_frames),
+                 (unsigned long)(g_half_sets / g_half_frames), g_half_sh[O2N_HALFPIX_NONE],
+                 g_half_sh[O2N_HALFPIX_X], g_half_sh[O2N_HALFPIX_SAMPLE], g_half_sh[O2N_HALFPIX_ODD]);
+        for (uint32_t k = 0; k < 5; k++) {
+            uint32_t m = 0;
+            for (uint32_t i = 1; i < 256; i++) {
+                m = g_half_off[i] > g_half_off[m] ? i : m;
+            }
+            if (!g_half_off[m]) {
+                break;
+            }
+            O2N_INFO("NVN: half the pixels: set back by command %u: %u times in %u frames", m,
+                     g_half_off[m], g_half_frames);
+            g_half_off[m] = 0;
+        }
+        memset(g_half_off, 0, sizeof(g_half_off));
+        g_half_frames = 0;
+        g_half_draws = g_half_whole = g_half_sets = g_half_odd = 0;
+    }
+    g_half_now = want;
+    g_half_max = __atomic_load_n(&g_half_full, __ATOMIC_RELAXED) ? HALF_FULL_W : HALF_MAX_W;
+}
+
+static void half_viewport(NvnQueueHost *q)
+{
+    DkViewport v = q->rs.vp[0];
+    v.x *= 0.5f;
+    v.width *= 0.5f;
+    dkCmdBufSetViewports(q->cb, 0, &v, 1);
+}
+
+/* An odd edge takes the whole pair in: one column more, never one less. */
+static void half_scissor(NvnQueueHost *q)
+{
+    DkScissor s = {0, 0, 0xFFFF, 0xFFFF};
+    if (q->rs.have_sc0) {
+        s = q->rs.sc0;
+        const uint32_t from = s.x / 2;
+        s.width = s.width >= 0xFFFF ? 0x7FFF : s.width ? (s.x + s.width + 1) / 2 - from : 0;
+        s.x = from;
+    }
+    dkCmdBufSetScissors(q->cb, 0, &s, 1);
+}
+
+static void half_set(NvnQueueHost *q, bool on)
+{
+    NvnReplayState *rs = &q->rs;
+    DkCmdBuf cb = q->cb;
+    DkMultisampleState m;
+    if (rs->have_ms) {
+        m = rs->ms;
+    } else {
+        dkMultisampleStateDefaults(&m);
+    }
+    /* The coarse depth of the tiles goes by the pixels of the mode it was
+       written in. */
+    dkCmdBufBarrier(cb, DkBarrier_Fragments, DkInvalidateFlags_Zcull);
+    rs->half = on;
+    g_half_sets++;
+    if (on) {
+        static const DkSampleLocation two[2] = {{0.25f, 0.5f}, {0.75f, 0.5f}};
+        m.mode = DkMsMode_2x;
+        m.rasterizerMode = DkMsMode_1x;
+        dkMultisampleStateSetLocations(&m, two, 2);
+    }
+    o2nCmdBufSetMethod3D(cb, MULTISAMPLE_MODE, on);
+    if (rs->half_w) {
+        /* A target of an odd width is one wider for pixels of two samples:
+           its rows end on a 64-byte block, so the column is there. */
+        o2nCmdBufSetMethod3D(cb, HALF_COLOR_WIDTH, rs->half_w + (on ? 1u : 0u));
+        o2nCmdBufSetMethod3D(cb, HALF_DEPTH_WIDTH, rs->half_w + (on ? 1u : 0u));
+    }
+    dkCmdBufBindMultisampleState(cb, &m);
+    const float k = on ? 2.0f : 1.0f;
+    dkCmdBufPushConstants(cb, dkMemBlockGetGpuAddr(g_support), SUPPORT_SIZE, O2N_HALFPIX_AT,
+                          sizeof(k), &k);
+    if (on) {
+        half_viewport(q);
+        half_scissor(q);
+    } else {
+        const DkScissor s0 = rs->have_sc0 ? rs->sc0 : (DkScissor){0, 0, 0xFFFF, 0xFFFF};
+        if (rs->vp_set & 1) {
+            dkCmdBufSetViewports(cb, 0, &rs->vp[0], 1);
+        }
+        dkCmdBufSetScissors(cb, 0, &s0, 1);
+    }
+}
+
+/* The 3D's passes: one colour target and a depth target of one size. */
+static bool half_wanted(NvnReplayState *rs, const RecRenderTargets *r, uint32_t n, bool depth)
+{
+    rs->half_w = 0;
+    if (!g_half_now || !g_support || !depth || n != 1 || !r->color[0].tex) {
+        return false;
+    }
+    uint32_t w = 0, h = 0, dw = 0, dh = 0;
+    target_size(&r->color[0], &w, &h);
+    target_size(&r->depth, &dw, &dh);
+    const NvnTexHost *c = nvn_tex_host(r->color[0].tex), *d = nvn_tex_host(r->depth.tex);
+    if (!c || !d || w != dw || h != dh || w < HALF_MIN_W || w > 0xFFF0u || h * 2 < w ||
+        c->target != NVN_TARGET_2D || d->target != NVN_TARGET_2D || c->samples > 1 ||
+        d->samples > 1) {
+        return false;
+    }
+    rs->half_w = (uint16_t)(w & 1 ? w : 0);
+    return true;
+}
+
+/* Before a draw with pixel shader ps: the GPU as the pass is to be drawn.
+   whole: a triangle over the whole picture, which is no surface. */
+static inline void half_draw(NvnQueueHost *q, const NvnShader *ps, bool whole)
+{
+    NvnReplayState *rs = &q->rs;
+    if (!rs->half_pass && !rs->half) {
+        return;
+    }
+    const bool odd = ps && ps->halfpix == O2N_HALFPIX_ODD;
+    const bool on = rs->half_pass && !whole && !odd && !rs->ms_multi && !rs->unshown &&
+                    !rs->fold_live && !rs->fold_n && (rs->vp_set & 1) &&
+                    rs->vp[0].width >= (float)HALF_MIN_W && rs->vp[0].width <= (float)g_half_max;
+    g_half_draws += on;
+    g_half_whole += !on;
+    g_half_odd += odd;
+    if (on != (bool)rs->half) {
+        half_set(q, on);
+    }
+}
+
+/* Commands that leave the pass as it is; before any other the GPU is set
+   back. */
+static bool half_keeps(uint32_t op)
+{
+    switch (op) {
+    case OP_VIEWPORTS:
+    case OP_DEPTH_RANGES:
+    case OP_SCISSORS:
+    case OP_PROGRAM:
+    case OP_UBO:
+    case OP_SSBO:
+    case OP_PUSH_CONST:
+    case OP_TEXTURE:
+    case OP_IMAGE:
+    case OP_SEP_TEXTURE:
+    case OP_SEP_SAMPLER:
+    case OP_VBUF:
+    case OP_VATTRIB:
+    case OP_VSTREAM:
+    case OP_BLEND:
+    case OP_COLOR:
+    case OP_CHMASK:
+    case OP_DEPTH_STENCIL:
+    case OP_POLYGON:
+    case OP_RAST_DISCARD:
+    case OP_MULTISAMPLE:
+    case OP_TEX_POOL:
+    case OP_SAMP_POOL:
+    case OP_DRAW:
+    case OP_DRAW_IDX:
+    case OP_DRAW_INDIRECT:
+    case OP_DRAW_IDX_INDIRECT:
+    case OP_MESH_DRAW:
+    case OP_DISPATCH:
+    case OP_DISPATCH_INDIRECT:
+    case OP_BARRIER:
+    case OP_EVENT:
+    case OP_FENCE:
+    case OP_WAIT:
+    case OP_REPORT_VALUE:
+    case OP_TILED_CACHE:
+    case OP_PRIM_RESTART:
+    case OP_DEPTH_BOUNDS:
+    case OP_PATCH_SIZE:
+    case OP_POLY_OFFSET:
+    case OP_STENCIL:
+    case OP_COUNTER:
+    case OP_STATE:
+    case OP_UPDATE_UBO:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -9246,6 +9817,11 @@ static uint32_t g_sc_nimg; /* swapchain images of the window presented last */
 /* gpu_swapchain_images (o2n/config.h): 0 as many as the window's textures. */
 static uint32_t g_sc_images;
 static bool g_fg_on; /* frame_generation */
+static bool g_fg_can;  /* the menu may turn it on */
+static uint32_t g_sharp; /* O2N_LIVE_SHARP */
+static uint32_t g_fg_cap = 2u; /* refreshes a picture stays at least */
+static uint32_t g_fg_want; /* set by the menu, read at a present: o2n_fg_profile's word */
+static bool g_menu_shown; /* the menu is only drawn on the game's own frames */
 
 void o2n_nvn_set_swapchain_images(uint32_t n)
 {
@@ -9264,6 +9840,9 @@ void o2n_nvn_set_swapchain_images(uint32_t n)
    gives that wait ("other submits waited"). */
 #define RING_SLICES 64
 #define RING_SLICES_SMALL 16
+/* The third queue and later: Ocarina of Time has four such, which send at most
+   one list of three records a frame, two of them three lists in a whole run. */
+#define RING_SLICES_TINY 8
 #define RING_SLICE (256u << 10)
 /* EVT149: spill slices. EVT148 stopped at its first gameplay frame:
    queue 1's GPU waited at the frame's start for an event the game's CPU
@@ -9299,7 +9878,7 @@ typedef struct {
 typedef struct {
     DkMemBlock ring;
     DkMemBlock c0; /* the queue's graphics bank 0 block (c0_stage) */
-    uint32_t nslices; /* RING_SLICES or RING_SLICES_SMALL */
+    uint32_t nslices; /* RING_SLICES, _SMALL or _TINY */
     uint32_t slice;
     bool armed[RING_ALL];
     DkFence fence[RING_ALL];
@@ -10539,7 +11118,7 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags, uint32_t game_cmd)
             main_taken = true;
         }
     }
-    r->nslices = main_taken ? RING_SLICES_SMALL : RING_SLICES;
+    r->nslices = !main_taken ? RING_SLICES : slot > 2 ? RING_SLICES_TINY : RING_SLICES_SMALL;
     DkMemBlockMaker mm;
     dkMemBlockMakerDefaults(&mm, g_nvn.dev, r->nslices * RING_SLICE);
     const int nv_was = o2n_nv_for(O2N_NV_FOR_SERVICE); /* as spill_take */
@@ -10605,6 +11184,14 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags, uint32_t game_cmd)
     g_gpfifo_want = 0;
     q->scratch = q->q ? scratch : 0;
     q->main = q->q && !main_taken;
+    if (q->q && slot == 2) {
+        g_qp_fd = g_gpfifo_fd;
+        g_qp_live = true;
+        g_qp_high = false;
+        if (g_qp_mode == 1) {
+            qp_set(true);
+        }
+    }
     if (q->q) {
         uint32_t sms = g_gpu_sms ? g_gpu_sms : 2, warps = g_gpu_warps ? g_gpu_warps : 128;
         O2N_INFO("NVN: deko3d queue %u: scratch 0x%x per warp (%lu KiB), command ring %u KiB, "
@@ -10682,6 +11269,9 @@ static uint32_t queue_fini(uint32_t slot)
     NvnQueueHost *q = &g_nvn.queues[slot - 1];
     QueueRing *r = &g_rings[slot - 1];
     fold_queue_gone(slot - 1);
+    if (slot == 2) {
+        g_qp_live = false;
+    }
     if (q->q) {
         dkQueueWaitIdle(q->q);
         /* A failed channel is seen at the next submit only; one that failed
@@ -12434,8 +13024,8 @@ static void gmem_probe_read(const GmemSnapshot *s)
    ms of a frame and the table needed a new one whenever a buffer block came or
    went. All have GMEM_BLOCK bytes, room for a whole table and its log. */
 #define GMEM_LOG_MAX ((O2N_GMEM_MAX_ENTRIES / 32u) * 4u + LOG_PROBE_BYTES)
-#define GMEM_BLOCK O2N_ALIGN_UP(O2N_GMEM_TABLE_WORDS * 4u + GMEM_LOG_MAX, DK_MEMBLOCK_ALIGNMENT)
-#define GMEM_SPARE 24u /* 6 MiB, when a frame took that many */
+#define GMEM_BLOCK O2N_ALIGN_UP(O2N_GMEM_ALL_WORDS * 4u + GMEM_LOG_MAX, DK_MEMBLOCK_ALIGNMENT)
+#define GMEM_SPARE 16u /* 9 MiB, when a frame took that many */
 static DkMemBlock g_gmem_spare[GMEM_SPARE];
 static uint32_t g_gmem_spares;
 static uint64_t g_gmem_block_made, g_gmem_block_again;
@@ -12685,7 +13275,7 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
         g_gmem_ranges = calloc(O2N_GMEM_MAX_ENTRIES - 1, sizeof(*g_gmem_ranges));
     }
     if (!g_gmem_words) {
-        g_gmem_words = calloc(O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS, sizeof(*g_gmem_words));
+        g_gmem_words = calloc(O2N_GMEM_ALL_WORDS, sizeof(*g_gmem_words));
     }
     if (!g_gmem_ranges || !g_gmem_words) {
         ONCE("NVN: no memory for the global-address table; raw-memory draws are skipped");
@@ -12779,7 +13369,17 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
         if (ok) {
             const O2nGmemIndex was = g_gmem_index;
             o2n_gmem_index(g_gmem_words, &g_gmem_index);
-            g_gmem_prev_n_words = O2N_GMEM_TABLE_WORDS;
+            O2nGmemQuick quick;
+            o2n_gmem_quick(g_gmem_words, &quick);
+            g_gmem_prev_n_words = O2N_GMEM_ALL_WORDS;
+            static uint32_t quick_lines, quick_full;
+            if (quick_lines < 12 && (!quick_lines || quick.full > quick_full + 256)) {
+                quick_lines++;
+                quick_full = quick.full;
+                O2N_INFO("NVN: the global-address table's one-read index: %u pages of 64 KiB and "
+                         "%u chunks of 2 MiB, %u found no room, %u ranges not of whole pages",
+                         quick.pages, quick.chunks, quick.full, quick.odd);
+            }
             static uint32_t lines;
             if (lines < 24 && (!lines || g_gmem_index.deepest > was.deepest ||
                                g_gmem_index.chunks >= was.chunks + 256)) {
@@ -13451,7 +14051,7 @@ static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const uint32_t gr
     if (rs->samp_pool[0]) {
         dkCmdBufBindSamplerDescriptorSet(cb, rs->samp_pool[0], (uint32_t)rs->samp_pool[1]);
     }
-    const DkShader *sh = &cs->shader;
+    const DkShader *sh = sh_use(q, cb, cs);
     dkCmdBufBindShaders(cb, DkStageFlag_Compute, &sh, 1);
     g_cs_owner = qi;
     const bool bound = emit_bindings(cb, rs, true, NVN_MAX_QUEUES); /* compute: no cache */
@@ -14640,7 +15240,7 @@ static void fold_restore(NvnQueueHost *q)
         rs->gs_off = 0;
         const NvnShader *g = stage_shader(rs, DkStage_Geometry);
         if (g && !rs->gover[DkStage_Geometry]) {
-            const DkShader *s = &g->shader;
+            const DkShader *s = sh_use(q, q->cb, g);
             dkCmdBufBindShaders(q->cb, DkStageFlag_Geometry, &s, 1);
         }
     }
@@ -14831,6 +15431,9 @@ static void log_textures(const NvnQueueHost *q, const NvnShader *s)
     }
 }
 
+/* The draw at hand is one triangle: it covers the whole picture. */
+static bool g_half_flat;
+
 static bool draw_ready(NvnQueueHost *q, uint32_t prim)
 {
     if (g_ltex_n) {
@@ -14898,6 +15501,7 @@ static bool draw_ready(NvnQueueHost *q, uint32_t prim)
         q->rs.gready = 1;
         q->rs.gready_gen = g_prog_gen;
     }
+    half_draw(q, q->rs.gsh[DkStage_Fragment], g_half_flat);
     if (q->rs.gs_check) {
         q->rs.gs_check = 0;
         gs_check(&q->rs);
@@ -15034,9 +15638,9 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
                 continue;
             }
             if (p->sh[i]->dk_stage == DkStage_Compute) {
-                csh = &p->sh[i]->shader;
+                csh = sh_use(q, q->cb, p->sh[i]);
             } else {
-                sh[n++] = &p->sh[i]->shader;
+                sh[n++] = sh_use(q, q->cb, p->sh[i]);
             }
         }
     }
@@ -16477,12 +17081,15 @@ static void rc_end(NvnQueueHost *q, bool on)
 #define HP_EVERY 3u /* frames between tries */
 #define HP_EVERY_LONG 6u /* the same of a model out of sight for HP_LONG tries */
 #define HP_LONG 12u
+#define HP_NEW 60u /* frames a piece that just came is left alone: what flies off a cut plant is
+                     small and gone within a second or two, and was out after ten frames */
 #define HP_LOST 12u /* frames after which a try's counts are given up */
 #define HP_BYTES (HP_MODELS * HP_COPIES * 16u)
 #define HP_NONE UINT32_MAX
 typedef struct {
     uint64_t key;
     uint32_t gen, tried; /* the last frames it was drawn in and tried in */
+    uint32_t born;       /* the first of the frames in a row it was drawn in */
     uint16_t n, before;  /* copies in frame gen, and in the one before it */
     uint16_t try_n;      /* copies counted in the try */
     uint16_t low;        /* tries in a row under the limit */
@@ -16499,12 +17106,13 @@ static uint32_t g_hp_chmask = UINT32_MAX; /* the game's colour write mask */
 enum { HP_OUT, HP_OPEN, HP_DRAW, HP_LEAVE, HP_BLIND };
 static uint32_t g_hp_mode, g_hp_slot = HP_NONE;
 static struct {
-    uint64_t pieces, left, blind, tried, shown, hid, many, full, lost, fresh;
+    uint64_t pieces, left, blind, tried, shown, hid, many, full, lost, fresh, young;
 } g_hp_w;
 
 void o2n_nvn_set_hide_pieces(uint32_t n)
 {
-    g_hp_px = n;
+    __atomic_store_n(&g_hp_want, n, __ATOMIC_RELEASE); /* from the next frame on: depth and
+                                                          colour of one go together */
 }
 
 static bool hp_make(void)
@@ -16674,9 +17282,14 @@ static uint32_t hp_draw(const NvnQueueHost *q, const RecDrawIdx *r)
         if (m->pending) {
             hp_read(m, now);
         }
+        if (!last) {
+            m->born = now;
+        }
         if (!last || m->before > HP_COPIES) {
             m->low = 0;
             m->hidden = 0;
+        } else if (now - m->born < HP_NEW) {
+            g_hp_w.young++;
         } else if (!m->pending && now - m->tried >=
                    (m->hidden && m->low >= HP_LONG ? HP_EVERY_LONG : HP_EVERY)) {
             m->pending = 1;
@@ -16730,13 +17343,15 @@ static void hp_window_log(uint64_t frames)
     }
     O2N_INFO("frame pacing: gpu_hide_pieces under %u pixels: of %lu counted pieces a frame, %lu left "
              "out and %lu tried out of sight (%lu tries); %lu past %u copies of a model and %lu with "
-             "no room always drawn; %lu new models; models hidden %lu times, shown again %lu, %lu tries lost",
+             "no room always drawn; %lu new models; models hidden %lu times, shown again %lu, %lu tries lost; "
+             "%lu just came and left alone",
              g_hp_px, (unsigned long)(g_hp_w.pieces / frames),
              (unsigned long)(g_hp_w.left / frames), (unsigned long)(g_hp_w.blind / frames),
              (unsigned long)(g_hp_w.tried / frames), (unsigned long)(g_hp_w.many / frames),
              HP_COPIES, (unsigned long)(g_hp_w.full / frames), (unsigned long)g_hp_w.fresh,
              (unsigned long)g_hp_w.hid,
-             (unsigned long)g_hp_w.shown, (unsigned long)g_hp_w.lost);
+             (unsigned long)g_hp_w.shown, (unsigned long)g_hp_w.lost,
+             (unsigned long)(g_hp_w.young / frames));
     memset(&g_hp_w, 0, sizeof(g_hp_w));
 }
 
@@ -16812,6 +17427,20 @@ static DkGpuAddr mesh_params(DkCmdBuf cb, const uint32_t *w, uint32_t n)
     return dkMemBlockGetGpuAddr(g_c0_ring) + off;
 }
 
+/* A mesh shader's parameter block: as a storage buffer, and as uniform buffer
+   0, which a shader of o2n_wait.py's const_params reads without waiting for
+   memory. That binding is the support buffer's for every other shader; no mesh
+   shader reads it, and emit_shader binds it again at each compute dispatch.
+   The block comes from the ring of the compute stage's bank 0 blocks
+   (c0_stage), uniform buffers as well: mesh_params' invalidation and those
+   after meshfix and the tasks cover the constant caches too
+   (o2n_dkCmdBufInvalidateData). */
+static void mesh_bind_params(DkCmdBuf cb, const DkBufExtents *par)
+{
+    dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, par, 1);
+    dkCmdBufBindUniformBuffers(cb, DkStage_Compute, 0, par, 1);
+}
+
 /* The non-mesh shader of program slot for deko3d stage st, NULL none. */
 static NvnShader *mesh_stage_shader(uint32_t slot, uint32_t st)
 {
@@ -16837,13 +17466,13 @@ static void mesh_restore(NvnQueueHost *q)
     for (uint32_t st = 0; st < DkStage_MaxGraphics; st++) {
         NvnShader *s = rs->gover[st] ? NULL : mesh_stage_shader(rs->gprog[st], st);
         if (s) {
-            sh[n++] = &s->shader;
+            sh[n++] = sh_use(q, q->cb, s);
         }
     }
     dkCmdBufBindShaders(q->cb, DkStageFlag_GraphicsMask, sh, n);
     NvnShader *cs = mesh_stage_shader(rs->cprog, DkStage_Compute);
     if (cs && cs->scratch <= q->scratch) {
-        const DkShader *c = &cs->shader;
+        const DkShader *c = sh_use(q, q->cb, cs);
         dkCmdBufBindShaders(q->cb, DkStageFlag_Compute, &c, 1);
     }
     rs->dirty |= NVN_DIRTY_GFX | NVN_DIRTY_COMPUTE;
@@ -17308,7 +17937,8 @@ static bool mesh_prims(NvnQueueHost *q, const NvnProgHost *p, NvnShader *vs, Nvn
     const DkPrimitive prim = p->mi.verts == 1   ? DkPrimitive_Points
                              : p->mi.verts == 2 ? DkPrimitive_Lines
                                                 : DkPrimitive_Triangles;
-    const DkShader *pair[2] = {&vs->shader, ps ? &ps->shader : NULL};
+    half_draw(q, ps, false);
+    const DkShader *pair[2] = {sh_use(q, cb, vs), ps ? sh_use(q, cb, ps) : NULL};
     dkCmdBufBindShaders(cb, DkStageFlag_GraphicsMask, pair, ps ? 2 : 1);
     if (!emit_shader(cb, rs, vs, NVN_STAGE_VERTEX, true, qi, raw, raw_tried) ||
         (ps && !emit_shader(cb, rs, ps, NVN_STAGE_FRAGMENT, true, qi, raw, raw_tried))) {
@@ -17931,6 +18561,40 @@ void o2n_nvn_set_mesh_hidden(uint32_t mode, const uint64_t *keys, uint32_t n)
     memcpy(g_mh_keys, keys, g_mh_nkeys * sizeof(g_mh_keys[0]));
 }
 
+/* gpu_tune (o2n/config.h): technique 0 is gpu_mesh_hidden, 1 gpu_mesh_light, 2
+   queue 2's high priority (gpu_queue_prio tune). */
+static O2nGpuTune g_tune;
+
+void o2n_nvn_set_gpu_tune(bool on)
+{
+    g_tune = (O2nGpuTune){.n = on ? g_qp_mode == 2 ? 3u : 2u : 0u, .want = (g_mh_on ? 1u : 0u) | (g_ml_on ? 2u : 0u)};
+    if (on) {
+        O2N_INFO("NVN: gpu_tune: gpu_mesh_hidden and gpu_mesh_light are tried in turns while the "
+                 "game runs; they start %s and %s", g_mh_on ? "on" : "off", g_ml_on ? "on" : "off");
+    }
+}
+
+/* A frame took the GPU gpu_us, and its end came wall_us after the last one's
+   (0: unknown): how two queues share the GPU shows only in the second. */
+static void tune_frame(uint32_t gpu_us, uint32_t wall_us)
+{
+    static const char *const k_name[3] = {"gpu_mesh_hidden", "gpu_mesh_light", "queue 2 high priority"};
+    if (!g_tune.n) {
+        return;
+    }
+    const uint32_t done = g_tune.done, now = o2n_gpu_tune(&g_tune, g_tune.k == 2 ? wall_us : gpu_us);
+    g_mh_on = now & 1u;
+    g_ml_on = now >> 1 & 1u;
+    if (g_tune.n > 2) {
+        qp_set(now >> 2 & 1u);
+    }
+    if (g_tune.done != done) {
+        O2N_INFO("gpu_tune: %s: GPU us a frame: off %u, on %u: %s %s", k_name[g_tune.last],
+                 g_tune.last_us[0], g_tune.last_us[1], g_tune.changed ? "now" : "stays",
+                 g_tune.want >> g_tune.last & 1u ? "on" : "off");
+    }
+}
+
 static void mh_fini(const NvnQueueHost *q)
 {
     MhDepth *d = &g_mh[q - g_nvn.queues];
@@ -18275,7 +18939,7 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
                 g_tt_d[td].tb = tb;
                 g_tt_d[td].tb_size = tsz;
             }
-            const DkShader *tsh = &ts->shader;
+            const DkShader *tsh = sh_use(q, NULL, ts);
             dkCmdBufBindShaders(tc, DkStageFlag_Compute, &tsh, 1);
             const uint32_t tgroups[3] = {tn, 1, 1};
             c0_cs_groups(ts, tgroups);
@@ -18298,12 +18962,12 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
             b->tasks = true;
             g_mesh_targs_draws++;
         }
-        const DkShader *msh = &ms->shader;
+        const DkShader *msh = sh_use(q, NULL, ms);
         dkCmdBufBindShaders(mc, DkStageFlag_Compute, &msh, 1);
         const uint32_t groups[3] = {gpu_n ? cap : n, 1, 1}; /* as mesh_draw gives them */
         c0_cs_groups(ms, groups);
         (void)emit_shader(mc, rs, ms, NVN_STAGE_TESS_EVALUATION, false, qi, &raw, &raw_tried);
-        dkCmdBufBindStorageBuffers(mc, DkStage_Compute, MESH_SB_PARAM, &bpar, 1);
+        mesh_bind_params(mc, &bpar);
         dkCmdBufBindStorageBuffers(mc, DkStage_Compute, MESH_SB_VTX, &bvtx, 1);
         dkCmdBufBindStorageBuffers(mc, DkStage_Compute, MESH_SB_IDX, &bidx, 1);
         if (ts) {
@@ -18351,7 +19015,7 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
             dkCmdBufBindShaders(lc, DkStageFlag_Compute, &msh, 1);
             c0_cs_groups(ms, groups);
             (void)emit_shader(lc, rs, ms, NVN_STAGE_TESS_EVALUATION, false, qi, &raw, &raw_tried);
-            dkCmdBufBindStorageBuffers(lc, DkStage_Compute, MESH_SB_PARAM, &bl, 1);
+            mesh_bind_params(lc, &bl);
             dkCmdBufBindStorageBuffers(lc, DkStage_Compute, MESH_SB_VTX, &bvtx, 1);
             dkCmdBufBindStorageBuffers(lc, DkStage_Compute, MESH_SB_IDX, &bidx, 1);
             dkCmdBufBindStorageBuffers(lc, DkStage_Compute, ML_SB, &blight, 1);
@@ -19036,7 +19700,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
                 /* The game's record {tasks, first} to the task dispatch. */
                 meshfix_run(cb, r->ind, tpar);
             }
-            const DkShader *tc = &ts->shader;
+            const DkShader *tc = sh_use(q, cb, ts);
             dkCmdBufBindShaders(cb, DkStageFlag_Compute, &tc, 1);
             uint32_t tgroups[3] = {tn, 1, 1};
             c0_cs_groups(ts, tgroups);
@@ -19111,7 +19775,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             tt_mark(cb, td, 2);
         }
         /* The mesh shader's workgroups. */
-        const DkShader *c = &ms->shader;
+        const DkShader *c = sh_use(q, cb, ms);
         dkCmdBufBindShaders(cb, DkStageFlag_Compute, &c, 1);
         uint32_t groups[3] = {n, 1, 1};
         c0_cs_groups(ms, groups);
@@ -19120,7 +19784,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             ok = false;
             break;
         }
-        dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &bpar, 1);
+        mesh_bind_params(cb, &bpar);
         dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_VTX, &bvtx, 1);
         dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_IDX, &bidx, 1);
         if (ts) {
@@ -19140,7 +19804,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
                many workgroups as it wrote into the header: a full barrier, as
                the command front end reads that. */
             shader_inval(cb, DkBarrier_Full, 0);
-            dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &blpar, 1);
+            mesh_bind_params(cb, &blpar);
             dkCmdBufDispatchComputeIndirect(cb, blight.addr);
         }
         /* The draw reads the mesh workgroups' vertices and indices from its
@@ -23182,6 +23846,8 @@ static void ptw_pre(uint64_t n)
 static void pass_present(uint64_t n)
 {
     g_presents_seen = n;
+    half_present();
+    g_hp_px = __atomic_load_n(&g_hp_want, __ATOMIC_ACQUIRE);
     /* The queues' last passes are not in the mosaic either. */
     mos_end_frame();
     hunt_end_frame();
@@ -25258,7 +25924,7 @@ static bool nn_up(NvnQueueHost *q, NvnReplayState *rs, const NvnShader *cs, uint
     /* The game's compute shader again, and its bindings sent anew at its
        next dispatch (as after a mesh draw). */
     if (cs->scratch <= q->scratch) {
-        const DkShader *c = &cs->shader;
+        const DkShader *c = sh_use(q, cb, cs);
         dkCmdBufBindShaders(cb, DkStageFlag_Compute, &c, 1);
     }
     rs->dirty |= NVN_DIRTY_COMPUTE;
@@ -26511,9 +27177,11 @@ static void spike_part(uint32_t qi, uint64_t lo, uint64_t hi, uint64_t *cs, uint
 
 /* The submit at entry n0 of queue qi took `own` GPU ticks without its waits:
    its parts between its waits and list starts, longest first kept, in order. */
+static void oq_force(uint32_t qi, uint64_t own_us);
 static void wt_spike_log(uint32_t qi, uint64_t n0, uint64_t own, uint64_t held)
 {
     WtState *s = g_wt;
+    oq_force(qi, gpu_us(own));
     if (s->spikes >= SPIKE_SUBMITS || s->spikes_win >= SPIKE_WINDOW) {
         return;
     }
@@ -27246,6 +27914,38 @@ void o2n_nvn_set_flow_half(uint32_t every)
 void o2n_nvn_set_frame_generation(bool on)
 {
     g_fg_on = on;
+}
+
+void o2n_nvn_smooth_can(void)
+{
+    g_fg_can = true;
+}
+
+void o2n_nvn_set_sharp(uint32_t word)
+{
+    __atomic_store_n(&g_sharp, word > 2u ? 2u : word, __ATOMIC_RELEASE);
+}
+
+/* Whether presents go through the sharpening one-pass upscaler: at 0.6 the
+   1024x576 picture keeps the detail of a 1280x720 one (framegen/nit117.py);
+   bilinear loses 8 % of it. Service thread. */
+static bool sharp_on(void)
+{
+    const uint32_t s = __atomic_load_n(&g_sharp, __ATOMIC_ACQUIRE);
+    if (s) {
+        o2n_up_set_strength(s == 1u ? 0.6f : 0.9f);
+    }
+    return s != 0;
+}
+
+void o2n_nvn_set_smooth_cap(uint32_t refreshes)
+{
+    __atomic_store_n(&g_fg_cap, refreshes == 1u ? 1u : 2u, __ATOMIC_RELEASE);
+}
+
+void o2n_nvn_set_smooth(uint32_t profile)
+{
+    __atomic_store_n(&g_fg_want, profile, __ATOMIC_RELEASE);
 }
 
 void o2n_nvn_set_fog_flat(bool on)
@@ -29406,6 +30106,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     /* rs->rt_written is set where the cases below start: draws and
        render-target clears. */
+    if (rs->half && !half_keeps(op)) {
+        g_half_off[op & 255u]++;
+        half_set(q, false);
+    }
     switch (op) {
     case OP_RENDER_TARGETS: {
         const RecRenderTargets *r = pl;
@@ -29429,6 +30133,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         bw_bind(q);
         lc_restore(q);
         rt_bind(cb, rs, r, pc, n, null_mask, has_depth ? &dv : NULL);
+        rs->half_pass = half_wanted(rs, r, n, has_depth);
         rs->rt_layers = (uint16_t)rt_layers(r, cv, n, null_mask, has_depth ? &dv : NULL);
         if (has_depth) {
             depth_seen_note(q, r->depth.tex);
@@ -29521,6 +30226,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             o2n_saltynx_viewport(v->x, v->y, v->width, v->height);
         }
         dkCmdBufSetViewports(cb, r->first, &rs->vp[r->first], r->n);
+        if (rs->half && r->first == 0) {
+            half_viewport(q);
+        }
         if (r->first == 0 && r->n) {
             vp_seen((uint32_t)rs->vp[0].width, (uint32_t)rs->vp[0].height);
             pass_key_update(rs);
@@ -29540,6 +30248,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             rs->vp[r->first + i].far = r->v[2 * i + 1];
         }
         dkCmdBufSetViewports(cb, r->first, &rs->vp[r->first], r->n);
+        if (rs->half && r->first == 0) {
+            half_viewport(q);
+        }
         break;
     }
     case OP_SCISSORS: {
@@ -29567,6 +30278,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             rs->sc0 = s[0];
             rs->have_sc0 = 1;
             g_cs_scissor = true;
+            if (rs->half) {
+                half_scissor(q);
+            }
         }
         break;
     }
@@ -29831,6 +30545,16 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         d.coverageModulation = (DkCoverageModulation)(m.coverage_modulation & 3);
         d.coverageToColorEnable = (m.coverage_to_color & NVN_MS_COV2COLOR_ON) != 0;
         d.coverageToColorOutput = m.coverage_to_color & 7;
+        rs->ms = d;
+        rs->have_ms = 1;
+        rs->ms_multi = d.mode != DkMsMode_1x || d.rasterizerMode != DkMsMode_1x ||
+                       d.alphaToCoverageEnable || d.coverageToColorEnable;
+        if (rs->half) {
+            if (rs->ms_multi) {
+                half_set(q, false);
+            }
+            break; /* else sent when the pass is over */
+        }
         dkCmdBufBindMultisampleState(cb, &d);
         break;
     }
@@ -29861,7 +30585,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         draw_pools(q, cb, rs);
         hp_other(q);
         rs->rt_written = 1;
+        g_half_flat = r->count == 3 && r->instances == 1;
         bool ready = draw_ready(q, r->prim);
+        g_half_flat = false;
         if (!ready && g_skip_last && g_skip_logged < 8) {
             g_skip_logged++;
             O2N_INFO("NVN: gpu_skip: queue %u, a draw of %u vertices from %u, %u instances from %u",
@@ -30879,6 +31605,8 @@ static __attribute__((noinline)) void replay_list(NvnQueueHost *q, uint64_t hand
 static bool fp_mark(NvnQueueHost *q, uint32_t kind);
 enum { DS_START, DS_MID, DS_END };
 static void ds_mark(NvnQueueHost *q, uint16_t ent, int kind);
+enum { DS_W_BIND = 1, DS_W_CLEAR, DS_W_COPY }; /* work without a draw, as the pixel shader of its entry */
+static void ds_work(NvnQueueHost *q, uint32_t what);
 static void fp_present(uint32_t qslot);
 /* The present gate group the present being run ends (nvn.c
    nvnQueuePresentTexture takes it when the game presents), or with
@@ -30940,6 +31668,9 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
                     (unsigned long)handles[i], w.bad, (unsigned long)w.bad_at, w.records,
                     w.bad == 1 ? (unsigned long)*(const uint64_t *)(uintptr_t)w.bad_at : 0ul);
         }
+    }
+    if (q->rs.half) {
+        half_set(q, false);
     }
     /* GPU state carries over to the next submit on the queue: the game's,
        not the geometry shader fold's. */
@@ -31072,9 +31803,9 @@ static uint32_t win_init(uint32_t slot)
        another number; the memory holds the game's count too, for the way
        back to it when the system refuses that number. */
     uint32_t game_n = w->ntex < 2 ? 2 : w->ntex > 3 ? 3 : (uint32_t)w->ntex;
-    /* Frame generation shows two pictures a frame: with fewer images its
-       presents would wait for the display. */
-    w->nimg = g_sc_images ? g_sc_images : g_fg_on ? NVN_SC_IMAGES_MAX : game_n;
+    /* Frame generation shows up to four pictures a frame: with fewer images
+       its presents would wait for the display. */
+    w->nimg = g_sc_images ? g_sc_images : g_fg_on || g_fg_can ? NVN_SC_IMAGES_MAX : game_n;
     uint32_t room = w->nimg > game_n ? w->nimg : game_n;
     DkMemBlockMaker mm;
     dkMemBlockMakerDefaults(&mm, g_nvn.dev,
@@ -33061,42 +33792,68 @@ static void bisect_record(NvnQueueHost *q, const DkImageView *screen, const NvnW
     GUARD_END(&g);
 }
 
-/* The in-game menu (o2n/livemenu.h): a panel in the middle of the picture,
-   drawn like the strip into one of two buffers, only while it is open. */
-#define MENU_PAD 16u
-#define MENU_LINE_H 24u
-#define MENU_W (O2N_MENU_COLS * O2N_GLYPH_W + 2u * MENU_PAD)
-#define MENU_H (O2N_MENU_LINES * MENU_LINE_H + 2u * MENU_PAD)
-#define MENU_SLOT ((MENU_W * MENU_H * 4u + 0xfffu) & ~0xfffu)
-_Static_assert(MENU_W <= SC_WIDTH && MENU_H <= SC_HEIGHT, "menu size");
+static uint32_t g_fs_rate10; /* pictures shown a second, times 10 (fs_step) */
+
+/* The in-game menu (o2n/livemenu.h): a sheet of parchment (o2n/menuart.h) in
+   the middle of the picture, drawn by the CPU into one of two linear images
+   and laid over it by the 2D engine with its alpha. Their memory is there only
+   while the menu is open. */
+#define MENU_SIDE O2N_MENU_ART
+#define MENU_SLOT ((MENU_SIDE * MENU_SIDE * 4u + 0xfffu) & ~0xfffu)
+_Static_assert(MENU_SIDE <= SC_WIDTH && MENU_SIDE <= SC_HEIGHT, "menu size");
+_Static_assert(MENU_SIDE * 4u % DK_IMAGE_LINEAR_STRIDE_ALIGNMENT == 0, "menu stride");
 
 static struct {
     DkMemBlock mem;
+    DkImage img[2];
     DkFence fence[2];
     bool fenced[2], drawn, failed, stale;
     uint32_t cur;
     uint64_t last_draw;
 } g_menu_px;
 
-static void menu_render(uint32_t *px)
+static bool menu_make(void)
 {
-    char t[O2N_MENU_LINES][O2N_MENU_COLS + 1];
-    uint32_t sel = 0;
-    const uint32_t n = o2n_menu_lines(g_ovl.fps10, t, &sel);
-    const uint32_t bg = OVL_RGB(0x12161C), on = OVL_RGB(0x2F6FDE);
-    o2n_fill_rect(px, MENU_W, MENU_W, MENU_H, 0, 0, MENU_W, MENU_H, bg);
-    for (uint32_t i = 0; i < n; i++) {
-        const uint32_t y = MENU_PAD + i * MENU_LINE_H, b = i == sel ? on : bg;
-        const uint32_t fg = i == sel || !i ? OVL_RGB(0xFFFFFF)
-                            : i + 1u == n  ? OVL_RGB(0x7C8796)
-                                           : OVL_RGB(0xC9D1DC);
-        if (i == sel) {
-            o2n_fill_rect(px, MENU_W, MENU_W, MENU_H, MENU_PAD / 2u, y, MENU_W - MENU_PAD,
-                          MENU_LINE_H, on);
-        }
-        o2n_draw_text(px, MENU_W, MENU_W, MENU_H, MENU_PAD, y + (MENU_LINE_H - O2N_GLYPH_H) / 2u,
-                      t[i], &g_ovl.font, fg, b);
+    DkImageLayoutMaker lm;
+    dkImageLayoutMakerDefaults(&lm, g_nvn.dev);
+    lm.flags = DkImageFlags_PitchLinear | DkImageFlags_Usage2DEngine;
+    lm.format = DkImageFormat_RGBA8_Unorm;
+    lm.dimensions[0] = lm.dimensions[1] = MENU_SIDE;
+    lm.pitchStride = MENU_SIDE * 4u;
+    DkImageLayout l;
+    dkImageLayoutInitialize(&l, &lm);
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, 2 * MENU_SLOT);
+    mm.flags = DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    if (dkImageLayoutGetSize(&l) > MENU_SLOT || !(g_menu_px.mem = memblock_create(&mm))) {
+        return false;
     }
+    for (uint32_t i = 0; i < 2; i++) {
+        dkImageInitialize(&g_menu_px.img[i], &l, g_menu_px.mem, i * MENU_SLOT);
+        g_menu_px.fenced[i] = false;
+    }
+    g_menu_px.drawn = false;
+    return true;
+}
+
+/* Shut, and the GPU done with it: the memory goes back. */
+static void menu_drop(void)
+{
+    for (uint32_t i = 0; i < 2; i++) {
+        if (g_menu_px.fenced[i] && dkFenceWait(&g_menu_px.fence[i], 0) != DkResult_Success) {
+            return;
+        }
+        g_menu_px.fenced[i] = false;
+    }
+    dkMemBlockDestroy(g_menu_px.mem);
+    g_menu_px.mem = NULL;
+}
+
+static bool menu_render(uint32_t *px)
+{
+    static O2nMenuView v; /* the service thread's */
+    o2n_menu_now(g_ovl.fps10, __atomic_load_n(&g_fg_want, __ATOMIC_RELAXED) ? g_fs_rate10 : 0, &v);
+    return o2n_menu_draw(px, menuart_bin, menuart_bin_size, &v);
 }
 
 static void menu_refresh(bool redraw, uint64_t now)
@@ -33106,8 +33863,11 @@ static void menu_refresh(bool redraw, uint64_t now)
     if (g_menu_px.stale) {
         const uint32_t t = g_menu_px.cur ^ 1u;
         if (!g_menu_px.fenced[t] || dkFenceWait(&g_menu_px.fence[t], 0) == DkResult_Success) {
-            menu_render((uint32_t *)((uint8_t *)dkMemBlockGetCpuAddr(g_menu_px.mem) +
-                                     (size_t)t * MENU_SLOT));
+            if (!menu_render((uint32_t *)((uint8_t *)dkMemBlockGetCpuAddr(g_menu_px.mem) +
+                                          (size_t)t * MENU_SLOT))) {
+                g_menu_px.failed = true;
+                return;
+            }
             dkMemBlockFlushCpuCache(g_menu_px.mem, t * MENU_SLOT, MENU_SLOT);
             g_menu_px.cur = t;
             g_menu_px.drawn = true;
@@ -33117,29 +33877,35 @@ static void menu_refresh(bool redraw, uint64_t now)
     }
 }
 
-static void menu_record(NvnQueueHost *q, const DkImageView *screen, const NvnWinHost *w)
+/* The menu's look at the buttons, once a frame of the game; whether its panel
+   changed. */
+static bool menu_look(void)
 {
     uint64_t held = 0;
     bool redraw = false;
     dd_pad_read(0, &held);
+    g_menu_shown = o2n_menu_present(held, armTicksToNs(armGetSystemTick()) / 1000000u, &redraw);
+    return redraw;
+}
+
+static void menu_record(NvnQueueHost *q, const DkImageView *screen, const NvnWinHost *w)
+{
+    bool redraw = menu_look();
     const uint64_t now = armGetSystemTick();
-    if (!o2n_menu_present(held, armTicksToNs(now) / 1000000u, &redraw)) {
+    if (!g_menu_shown) {
         g_menu_px.drawn = false;
-        return;
-    }
-    if (g_menu_px.failed || w->width < MENU_W || w->height < MENU_H || !ovl_font()) {
-        return;
-    }
-    if (!g_menu_px.mem) {
-        DkMemBlockMaker mm;
-        dkMemBlockMakerDefaults(&mm, g_nvn.dev, 2 * MENU_SLOT);
-        mm.flags = DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached;
-        g_menu_px.mem = memblock_create(&mm);
-        if (!g_menu_px.mem) {
-            g_menu_px.failed = true;
-            O2N_ERR("NVN: menu: no memory block for the panel; it works unseen");
-            return;
+        if (g_menu_px.mem) {
+            menu_drop();
         }
+        return;
+    }
+    if (g_menu_px.failed || w->width < MENU_SIDE || w->height < MENU_SIDE) {
+        return;
+    }
+    if (!g_menu_px.mem && !menu_make()) {
+        g_menu_px.failed = true;
+        O2N_ERR("NVN: menu: no memory block for the panel; it works unseen");
+        return;
     }
     ovl_rates(now, w->presents);
     menu_refresh(redraw, now);
@@ -33154,10 +33920,14 @@ static void menu_record(NvnQueueHost *q, const DkImageView *screen, const NvnWin
         return;
     }
     dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
-    DkCopyBuf src = {dkMemBlockGetGpuAddr(g_menu_px.mem) + (DkGpuAddr)g_menu_px.cur * MENU_SLOT, 0,
-                     0};
-    DkImageRect r = {(w->width - MENU_W) / 2u, (w->height - MENU_H) / 2u, 0, MENU_W, MENU_H, 1};
-    dkCmdBufCopyBufferToImage(q->cb, &src, screen, &r, 0);
+    /* Both as plain bytes, so that the blend is the drawn colours'. */
+    DkImageView sv, dv = *screen;
+    dkImageViewDefaults(&sv, &g_menu_px.img[g_menu_px.cur]);
+    dv.format = DkImageFormat_RGBA8_Unorm;
+    const DkImageRect sr = {0, 0, 0, MENU_SIDE, MENU_SIDE, 1};
+    const DkImageRect r = {(w->width - MENU_SIDE) / 2u, (w->height - MENU_SIDE) / 2u, 0,
+                           MENU_SIDE, MENU_SIDE, 1};
+    dkCmdBufBlitImage(q->cb, &sv, &sr, &dv, &r, DkBlitFlag_ModePremultBlend, 0xffffffffu);
     dkCmdBufSignalFence(q->cb, &g_menu_px.fence[g_menu_px.cur], false);
     g_menu_px.fenced[g_menu_px.cur] = true;
     GUARD_END(&g);
@@ -33193,7 +33963,7 @@ static void ovl_fini(void)
 static bool present_upscale(NvnQueueHost *q, NvnWinHost *w, const NvnTexHost *t,
                             const DkImageRect *sr, int img)
 {
-    uint32_t mode = g_o2n_gfx.upscale;
+    uint32_t mode = g_o2n_gfx.upscale ? g_o2n_gfx.upscale : sharp_on() ? O2N_UP_SHARP : 0;
     O2nUpRect src = {sr->x, sr->y, sr->width, sr->height};
     O2nUpRect dst = {0, 0, w->width, w->height};
     if (!mode || img < 0 || (uint32_t)img >= w->nimg || !o2n_up_wants(mode, src, dst, t->format)) {
@@ -33228,10 +33998,7 @@ static bool present_upscale(NvnQueueHost *q, NvnWinHost *w, const NvnTexHost *t,
 static uint64_t g_sc_int_n[5], g_sc_int_changes;
 static uint64_t g_game_int_n[5]; /* the game's presents by the interval it asked for (0: none) */
 
-/* Frame generation: what the present under way shows instead of the window
-   texture (NULL: that texture), and for how many refreshes (0: as the game
-   asked). */
-static const DkImage *g_fg_show;
+/* For how many refreshes the present under way shows (0: as the game asked). */
 static int32_t g_fg_hold;
 
 /* Acquires a swapchain image, copies window texture idx into it (or dark
@@ -33299,8 +34066,8 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
            engine would decode it on the way and the picture would show far
            too dark. */
         DkImageView sv;
-        dkImageViewDefaults(&sv, g_fg_show ? g_fg_show : &t->img);
-        sv.format = g_fg_show ? DkImageFormat_None : nvn_window_raw_format(t->format);
+        dkImageViewDefaults(&sv, &t->img);
+        sv.format = nvn_window_raw_format(t->format);
         const int32_t *crop = w->shown_crop;
         uint32_t sw = crop[2] > 0 ? (uint32_t)crop[2] : 0;
         uint32_t sh = crop[3] > 0 ? (uint32_t)crop[3] : 0;
@@ -33315,7 +34082,7 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
            rasterizing (deko3d's OriginLowerLeft), so memory is already top
            down for scanout. */
         mk_present(q, 1);
-        if (g_fg_show || !present_upscale(q, w, t, &sr, img)) {
+        if (!present_upscale(q, w, t, &sr, img)) {
             uint32_t flags = DkBlitFlag_FilterLinear;
             tc_flush(q->cb, &q->rs);
             dkCmdBufBlitImage(q->cb, &sv, &sr, &dv, &dr, flags, 0);
@@ -33329,10 +34096,10 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
     }
     ovl_record(q, &dv, w, stall_ms);
     bisect_record(q, &dv, w);
-    if (!stall_ms && !g_fg_show) {
+    if (!stall_ms) {
         menu_record(q, &dv, w);
     }
-    if (!stall_ms && !g_fg_show) {
+    if (!stall_ms) {
         bw_present(q, &dv, w->width, w->height, t, w->presents + 1);
         probe_read();
         probe_record(q, &dv, w->width, w->height, w->height - OVL_H + 4, t && t->ok ? t : NULL,
@@ -33370,87 +34137,280 @@ static void present_crop(const NvnCall *c, int32_t crop[4])
     crop[3] = (int32_t)(uint32_t)(c->a[5] >> 32);
 }
 
-/* Frame generation for the present of window texture idx: makes the picture
-   before it and shows it, and leaves in g_fg_hold how long the frame itself
-   stays. With P refreshes of work between the game's last presents, the made
-   picture stays for half of them and the frame for the rest; the two together
-   never ask for more than the game's own interval, or the time it takes if
-   that is longer, so nothing queues up (o2n_fg_hold). */
-static void fg_present(NvnQueueHost *q, NvnWinHost *w, uint32_t idx)
+/* The menu may turn frame generation on: its queue, code and data before that,
+   at the first present, while there is memory; its pictures come with it. */
+static __attribute__((noinline)) void fg_ahead(uint32_t width, uint32_t height)
 {
-    static uint32_t last_slot; /* the window texture presented before */
-    static uint64_t last_at;
-    static uint64_t last_wait; /* g_acquire_ticks then */
-    static float took;         /* ms of work between presents, smoothed */
-    g_fg_hold = 0;
-    if (!g_fg_on) {
+    NvnGuard g;
+    if (GUARD_TRY(&g)) {
+        guard_log("frame generation's memory");
+        o2n_fg_failed();
+        g_fg_can = false;
         return;
     }
-    uint32_t slot = idx < NVN_WINDOW_TEXTURES ? w->tex[idx] : 0;
-    const NvnTexHost *t = nvn_tex_host(slot);
+    g_fg_can = o2n_fg_prepare(width, height);
+    GUARD_END(&g);
+}
+
+/* A frame's pictures on their way to the display (nvn_framegen.c). They go
+   once the GPU is done with them (o2n_nvn_post_step looks, as for pending
+   presents): the present of a frame runs a frame's time before its GPU work
+   ends, and pictures the display got then were all due when it ended, one
+   over the other. Service thread. */
+typedef struct {
+    uint32_t w, n, next;           /* its window (1-based); pictures, and the next to go */
+    const DkImage *pic[O2N_FG_SHOWN];
+    int32_t hold;
+    float at, span;                /* o2n_fg_plan's first place and span; span 0: none made */
+    DkImageRect sr;
+    DkFence ready;
+    bool done;                     /* ready is known to have signalled */
+    uint64_t made_at;              /* when it was sent to the GPU */
+} FgShow;
+static FgShow g_fs[O2N_FG_SETS];
+static uint32_t g_fs_head, g_fs_tail;
+static O2nFgScreen g_fs_scr;
+static float g_fs_lead;            /* the last frame's, with g_fs_known */
+static bool g_fs_known;
+static float g_fs_lead_sum, g_fs_lead_min;
+static uint32_t g_fs_leads;
+static uint64_t g_fs_wait_us, g_fs_waits, g_fs_forced, g_fs_sent;
+
+static bool fs_pending(void)
+{
+    return g_fs_head != g_fs_tail;
+}
+
+static bool fs_ready(void)
+{
+    if (!fs_pending()) {
+        return false;
+    }
+    FgShow *s = &g_fs[g_fs_tail % O2N_FG_SETS];
+    if (!s->done && dkFenceWait(&s->ready, 0) == DkResult_Success) {
+        s->done = true;
+        g_fs_wait_us += armTicksToNs(armGetSystemTick() - s->made_at) / 1000u;
+        g_fs_waits++;
+    }
+    return s->done && o2n_gfx_image_wait(0);
+}
+
+static void fs_step(void)
+{
+    FgShow *s = &g_fs[g_fs_tail % O2N_FG_SETS];
+    NvnWinHost *w = &g_nvn.wins[s->w - 1];
+    if (!w->sc) {
+        g_fs_tail++;
+        return;
+    }
+    const uint32_t i = s->next++;
+    if (s->next >= s->n) {
+        g_fs_tail++; /* its images stay until a later frame takes the set */
+    }
+    if (s->hold != w->sc_interval) {
+        w->sc_interval = s->hold;
+        dkSwapchainSetSwapInterval(w->sc, (uint32_t)s->hold);
+        g_sc_int_changes++;
+    }
+    g_sc_int_n[s->hold < 4 ? s->hold : 4]++;
+    const uint64_t t0 = armGetSystemTick();
+    for (uint32_t k = 0; k < 200 && !o2n_gfx_image_wait(500000); k++) {
+    }
+    g_acquire_ticks += armGetSystemTick() - t0;
+    const double now = (double)armTicksToNs(armGetSystemTick()) / 1e6;
+    if (!i) {
+        g_fs_known = s->span > 0.0f && g_fs_scr.free > 0.0;
+        if (g_fs_known) {
+            g_fs_lead = o2n_fg_lead(&g_fs_scr, now, s->at, s->span);
+            g_fs_lead_sum += g_fs_lead;
+            g_fs_lead_min = !g_fs_leads || g_fs_lead < g_fs_lead_min ? g_fs_lead : g_fs_lead_min;
+            g_fs_leads++;
+        }
+    }
+    NvnGuard g;
+    if (GUARD_TRY(&g)) {
+        guard_log("frame generation's present");
+        o2n_up_failed();
+        O2N_ERR("NVN: frame generation: off after that error");
+        o2n_fg_failed();
+        g_fg_on = g_fg_can = false;
+        g_fs_tail = g_fs_head;
+        return;
+    }
+    g_fs_sent++;
+    o2n_fg_send(w->sc, w->images, w->img_w, w->img_h, s->pic[i], &s->sr, w->width, w->height,
+                !g_o2n_gfx.upscale && sharp_on());
+    GUARD_END(&g);
+    if (!(g_fs_scr.grid > 0.0) || now - g_fs_scr.free > 1000.0) {
+        g_fs_scr.grid = now;
+    }
+    (void)o2n_fg_sent(&g_fs_scr, now, s->hold);
+    o2n_fg_seen(&g_fs_scr, now, o2n_gfx_images_left());
+    o2n_saltynx_present();
+    static uint64_t since;
+    static uint32_t n;
+    const uint64_t ns = armTicksToNs(t0 - since);
+    n++;
+    if (ns >= 1000000000ull) {
+        g_fs_rate10 = ns < 2000000000ull ? (uint32_t)((uint64_t)n * 10000000000ull / ns) : 0;
+        since = t0;
+        n = 0;
+    }
+}
+
+/* Shows what waits until at most keep frames do. */
+static void fs_flush(uint32_t keep)
+{
+    while (g_fs_head - g_fs_tail > keep) {
+        FgShow *s = &g_fs[g_fs_tail % O2N_FG_SETS];
+        if (!s->done) {
+            (void)dkFenceWait(&s->ready, 1000000000);
+            s->done = true;
+            g_fs_forced++;
+        }
+        fs_step();
+    }
+}
+
+static uint32_t g_fg_last_slot; /* the window texture presented before; 0: none */
+static uint64_t g_fg_last_at;
+
+/* Frame generation for the present of window texture idx: makes the pictures
+   before it and leaves them and the frame's copy to fs_step (o2n_fg_plan: how
+   long each stays). False: the frame is to be shown as without it. */
+static bool fg_make(NvnQueueHost *q, NvnWinHost *w, uint32_t slot,
+                    const NvnTexHost *t, const O2nFgProfile *prof)
+{
+    static uint64_t last_wait; /* g_acquire_ticks then */
+    static O2nFgPace pace;
     uint64_t now = armGetSystemTick();
-    float ms = last_at ? (float)(armTicksToNs(now - last_at) / 1000u) / 1000.0f : 1000.0f;
+    float ms = g_fg_last_at ? (float)(armTicksToNs(now - g_fg_last_at) / 1000u) / 1000.0f : 1000.0f;
     const float waited = (float)(armTicksToNs(g_acquire_ticks - last_wait) / 1000u) / 1000.0f;
-    uint32_t prev = last_slot;
-    last_at = now;
+    uint32_t prev = g_fg_last_slot;
+    g_fg_last_at = now;
     last_wait = g_acquire_ticks;
-    last_slot = slot;
+    g_fg_last_slot = slot;
     if (!t || !t->ok || (t->format != 0x25 && t->format != 0x38)) {
         o2n_fg_forget();
-        last_slot = 0;
-        return;
+        g_fg_last_slot = 0;
+        return false;
     }
     /* After a load or a sleep the frame before is too old to blend with. */
     bool near = ms < 150.0f;
-    int32_t a, own;
-    o2n_fg_hold(&took, near, ms, waited, w->shown_interval > 0 ? w->shown_interval : 1, &a, &own);
+    /* What the display has room for beside the one it shows. */
+    const uint32_t room = w->nimg > 2u ? w->nimg - 1u : 1u;
+    O2nFgPlan plan;
+    o2n_fg_plan(&pace, prof->made + 1u < room ? prof->made + 1u : room,
+                (int32_t)__atomic_load_n(&g_fg_cap, __ATOMIC_ACQUIRE), near, ms, waited,
+                w->shown_interval > 0 ? w->shown_interval : 1, g_fs_known, g_fs_lead, &plan);
     const NvnTexHost *l = near && prev != slot ? nvn_tex_host(prev) : NULL;
     if (l && (!l->ok || l->width != t->width || l->height != t->height ||
               l->format != t->format)) {
         l = NULL;
     }
-    const float p = took / 16.667f;
-    if (w->shown_interval < 2 && p < 1.6f) {
+    if (!plan.n) {
         l = NULL; /* already a frame a refresh */
     }
-    static DkFence before, done;
+    fs_flush(O2N_FG_SETS - 1u);
+    const uint32_t set = g_fs_head % O2N_FG_SETS;
+    FgShow *const f = &g_fs[set];
+    static DkFence before;
     ring_begin(q);
     tc_flush(q->cb, &q->rs);
     dkCmdBufSignalFence(q->cb, &before, true);
     ring_submit(q);
     const DkImage *volatile out = NULL;
+    volatile bool made = false;
     volatile bool sent = false;
     NvnGuard g;
     if (GUARD_TRY(&g)) {
         guard_log("frame generation");
         O2N_ERR("NVN: frame generation: off after that error");
         o2n_fg_failed();
-        g_fg_on = false;
-        return;
+        g_fg_on = g_fg_can = false;
+        return false;
     }
-    const DkImage *made = NULL;
+    const DkImage *pics = NULL;
+    bool any = false;
     sent = o2n_fg_frame(&before, &t->img, l ? &l->img : NULL, t->format, t->width, t->height,
-                        &done, &made);
-    out = made;
+                        prof, plan.at, plan.n, set, &f->ready, &pics, &any);
+    out = pics;
+    made = any;
     GUARD_END(&g);
     if (!sent) {
-        return;
+        return false;
     }
     /* Later work of the game may draw over the older texture: it waits. */
     ring_begin(q);
-    dkCmdBufWaitFence(q->cb, &done);
-    rw_note(q, RW_PRESENT_UP, &done);
+    dkCmdBufWaitFence(q->cb, &f->ready);
+    rw_note(q, RW_PRESENT_UP, &f->ready);
     ring_submit(q);
-    if (!out) {
-        return;
+    const int32_t *crop = w->shown_crop;
+    const bool whole = crop[2] <= 0 || crop[3] <= 0;
+    f->sr = (DkImageRect){(uint32_t)(crop[0] > 0 ? crop[0] : 0), (uint32_t)(crop[1] > 0 ? crop[1] : 0),
+                          0, whole ? t->width : (uint32_t)crop[2],
+                          whole ? t->height : (uint32_t)crop[3], 1};
+    f->w = (uint32_t)(w - g_nvn.wins) + 1u;
+    f->next = 0;
+    f->done = false;
+    f->made_at = armGetSystemTick();
+    f->n = made ? plan.n : 1u;
+    f->hold = plan.hold;
+    f->at = made ? plan.at[0] : 0.0f;
+    f->span = made ? plan.span : 0.0f;
+    for (uint32_t i = 0; i < f->n; i++) {
+        f->pic[i] = &out[i];
     }
-    uint32_t tslot;
-    bool copied;
-    g_fg_show = out;
-    g_fg_hold = a;
-    present_frame(q, w, idx, 0, 0, &tslot, &copied);
-    g_fg_show = NULL;
-    g_fg_hold = own;
+    g_fs_head++;
+    return true;
+}
+
+#define FG_OFF_PRESENTS 300u
+/* Before the present of window texture idx: with frame generation on, fg_make.
+   True: the frame is shown that way. */
+static bool fg_present(NvnQueueHost *q, NvnWinHost *w, uint32_t idx)
+{
+    static bool ahead;         /* its memory was asked for */
+    static uint32_t off;       /* presents without it in a row */
+    g_fg_hold = 0;
+    uint32_t slot = idx < NVN_WINDOW_TEXTURES ? w->tex[idx] : 0;
+    const NvnTexHost *const t = nvn_tex_host(slot);
+    const uint32_t word = __atomic_load_n(&g_fg_want, __ATOMIC_ACQUIRE);
+    const O2nFgProfile *prof = g_fg_can && !g_menu_shown ? o2n_fg_profile(word) : NULL;
+    if (!prof && g_fg_on) {
+        prof = o2n_fg_profile(2u); /* frame_generation = on */
+    }
+    static const O2nFgProfile *was;
+    if (prof != was) {
+        was = prof;
+        O2N_INFO("NVN: frame generation: profile %s, up to %u picture(s) made a frame",
+                 prof ? prof->name : "off", prof ? prof->made : 0u);
+    }
+    if (!prof) {
+        if (g_fg_last_at) {
+            o2n_fg_forget();
+            g_fg_last_slot = 0;
+            g_fg_last_at = 0;
+        }
+        if (g_fg_can && !ahead && t && t->ok) {
+            ahead = true;
+            fg_ahead(t->width, t->height);
+        }
+        fs_flush(0);
+        /* Off for good, not for a look at the menu: 21 MiB the game can use. */
+        if (off < FG_OFF_PRESENTS && ++off == FG_OFF_PRESENTS) {
+            o2n_fg_drop();
+        }
+        return false;
+    }
+    off = 0;
+    ahead = true;
+    if (fg_make(q, w, slot, t, prof)) {
+        return true;
+    }
+    fs_flush(0);
+    o2n_fg_tidy();
+    return false;
 }
 
 /* Shows window texture idx with the crop and present interval the game
@@ -33468,8 +34428,19 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int3
     g_game_int_n[interval < 0 ? 0 : interval < 4 ? interval : 4]++;
     uint32_t tslot;
     bool copied;
-    fg_present(q, w, idx);
-    present_frame(q, w, idx, 0, g_present_group, &tslot, &copied);
+    const bool made = fg_present(q, w, idx);
+    if (made) {
+        tslot = idx < NVN_WINDOW_TEXTURES ? w->tex[idx] : 0;
+        copied = true;
+        menu_look();
+        /* What present_frame does once a frame. */
+        g_early_spent = 0;
+        output_follow(w, false);
+        __atomic_store_n(&g_o2n_gfx.acq_wait, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_o2n_gfx.acq_seq, 1u, __ATOMIC_RELEASE);
+    } else {
+        present_frame(q, w, idx, 0, g_present_group, &tslot, &copied);
+    }
     g_fg_hold = 0;
     w->presents++;
     g_shown_gen++;
@@ -33480,7 +34451,9 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int3
     fp_present(qslot);
     cut_pending_tick();
     ts_poll();
-    o2n_saltynx_present();
+    if (!made) {
+        o2n_saltynx_present(); /* else each picture counts (fs_step) */
+    }
     pass_present(w->presents);
     cap_present(w->presents);
     dd_present(w->presents);
@@ -33535,7 +34508,7 @@ static uint64_t g_pp_count, g_pp_ticks;
 
 bool o2n_nvn_presents_pending(void)
 {
-    return g_pp_head != g_pp_tail;
+    return g_pp_head != g_pp_tail || fs_pending();
 }
 
 /* A waiting present may run now: the display has an image free, or it
@@ -33645,6 +34618,11 @@ static bool pp_uses(uint32_t tex, uint32_t pool)
    and calls that change windows, queues or the device, or test the GPU. */
 static void pp_hazard(const NvnCall *c)
 {
+    if (c->op == NC_WIN_INIT || c->op == NC_WIN_FINI || c->op == NC_QUEUE_FINI ||
+        c->op == NC_DEVICE_RESET) {
+        fs_flush(0);
+        o2n_fg_idle();
+    }
     switch (c->op) {
     case NC_TEX_FINI:
         if (pp_uses((uint32_t)c->a[0], 0)) {
@@ -33692,7 +34670,7 @@ static void pp_hazard(const NvnCall *c)
 void o2n_nvn_idle(void)
 {
     if (!g_o2n_gfx.overlay || !g_ovl.have_last || g_ovl.failed ||
-        !__atomic_load_n(&g_nvn.device_up, __ATOMIC_ACQUIRE) || g_pp_head != g_pp_tail) {
+        !__atomic_load_n(&g_nvn.device_up, __ATOMIC_ACQUIRE) || g_pp_head != g_pp_tail || fs_pending()) {
         return;
     }
     uint64_t now = armGetSystemTick();
@@ -34054,6 +35032,8 @@ static uint32_t device_reset(void)
     }
     g_ncode = 0;
     g_code_cur = -1;
+    g_code_room.n = 0;
+    g_code_room.bytes = 0;
     for (uint32_t i = 0; i < g_c1_n; i++) {
         dkMemBlockDestroy(g_c1[i]);
     }
@@ -34560,7 +35540,7 @@ static void fp_bind(NvnQueueHost *q, const RecRenderTargets *r, uint32_t n, bool
     if (!fp_queue(q)) {
         return;
     }
-    ds_mark(q, O2N_DT_NONE, DS_MID);
+    ds_work(q, DS_W_BIND);
     g_fp.w.binds++;
     if (g_fp.open && !fp_control(g_fp.frame) && !fp_mark(q, O2N_PT_BIND)) {
         g_fp.w.binds_untimed++;
@@ -34689,7 +35669,7 @@ static void fp_note(NvnQueueHost *q, bool copy)
     if (!fp_queue(q)) {
         return;
     }
-    ds_mark(q, O2N_DT_NONE, DS_MID);
+    ds_work(q, copy ? DS_W_COPY : DS_W_CLEAR);
     if (!copy) {
         fp_switch(q, g_fp.rt_cur);
     }
@@ -34914,6 +35894,17 @@ static void ds_draw(NvnQueueHost *q, uint64_t vs, uint64_t ps)
     ds_mark(q, i, DS_MID); /* ends the draw before even without an entry */
 }
 
+/* A bind of targets, a clear or a copy: its work has an entry of its own, in
+   the pass it came after, so that the list says what it took. */
+static void ds_work(NvnQueueHost *q, uint32_t what)
+{
+    uint16_t i = O2N_DT_NONE;
+    if (g_ds.active && g_ds.open && !g_ds.full && fp_queue(q)) {
+        i = o2n_dt_find(&g_ds.dt, (uint8_t)g_fp.rt_cur, false, 0, what, g_fp.frame);
+    }
+    ds_mark(q, i, DS_MID);
+}
+
 /* A mesh draw in a sampled frame, before its first step: all its steps are
    one piece, by its mesh and pixel shaders, in the targets' entry. Its time
    went to the ordinary draw before it until EVT167. */
@@ -35039,6 +36030,15 @@ static void ds_log(void)
         fp_pass_name(e->pass, name, sizeof(name));
         uint64_t ms100 = e->ticks * 100 / nf / tpm, d10 = e->draws * 10 / nf;
         uint64_t w100 = e->wait_ticks * 100 / nf / tpm, w10 = e->waited * 10 / nf;
+        if (!e->mesh && !e->vs && e->ps >= DS_W_BIND && e->ps <= DS_W_COPY) {
+            static const char *const k_work[] = {"target binds", "clears", "copies"};
+            O2N_INFO("frame pacing:   %s: %s: %lu.%02lu ms a frame (%lu%%), %lu.%lu a frame", name,
+                     k_work[e->ps - DS_W_BIND], (unsigned long)(ms100 / 100),
+                     (unsigned long)(ms100 % 100),
+                     (unsigned long)(t->busy ? e->ticks * 100 / t->busy : 0),
+                     (unsigned long)(d10 / 10), (unsigned long)(d10 % 10));
+            continue;
+        }
         O2N_INFO_LONG("frame pacing:   %s: %s %016lx ps %016lx: %lu.%02lu ms a frame (%lu%%), "
                       "%lu.%lu draws (%lu.%lu behind a wait: %lu.%02lu ms), %lu vertices, %lu "
                       "pixels a frame",
@@ -35059,7 +36059,7 @@ static void ds_log(void)
     uint64_t out100 = t->busy > all ? (t->busy - all) * 100 / nf / tpm : 0;
     O2N_INFO("frame pacing: GPU time by pass in those frames (each pass's draws, whatever their "
              "shaders; a compute shader's dispatches count as draws), most first; work outside "
-             "them (clears, copies) %lu.%02lu ms a frame:",
+             "them %lu.%02lu ms a frame (target binds, clears and copies are in the pass before them):",
              (unsigned long)(out100 / 100), (unsigned long)(out100 % 100));
     for (uint32_t i = 0; i < np && i < DS_PASS_LINES; i++) {
         char name[72];
@@ -35095,8 +36095,7 @@ static void ds_log(void)
 /* --- compute on the queues that do not present ---------------------------- */
 
 /* GPU time of the dispatches on the game's other queues (a game may run a
-   particle simulation there): with the diagnostics setting, in the frames
-   that get pass timestamps, a timestamp before each such dispatch and one
+   particle simulation there): in the frames oq_frame names, a timestamp before each such dispatch and one
    after it, behind a barrier that waits for it; read FP_LAG frames later.
    Work of the queue that presents can run between the two (this does not
    tell how the GPU shares itself between queues), so a span is the
@@ -35104,8 +36103,8 @@ static void ds_log(void)
    the compute shaders by their spans. Dispatches on the big-scratch queue
    are only counted: the timestamp is a 3D engine report and that queue is
    made for compute only. */
-#define OQ_DISPATCHES 64u /* timed per frame */
-#define OQ_KEYS 12u       /* compute shaders told apart in a summary */
+#define OQ_DISPATCHES 192u /* timed per frame: Zelda's compute queue has about 120 */
+#define OQ_KEYS 40u        /* compute shaders told apart in a summary */
 #define OQ_BLOCK ((uint32_t)(FP_RING * OQ_DISPATCHES * 2u * sizeof(FpMark)))
 _Static_assert(OQ_BLOCK % DK_MEMBLOCK_ALIGNMENT == 0, "oq block size");
 
@@ -35127,13 +36126,55 @@ static struct {
        timed (no room, or no timestamp read) and dispatches on the
        big-scratch queue. */
     uint64_t frames, ticks, other, dispatches, untimed, big;
+    /* The frames timed because a submit of such a queue stalled the GPU
+       (oq_force), how often that was done and the long dispatches told. */
+    uint64_t force_from, force_to;
+    uint32_t forced, told;
 } g_oq;
+
+#define OQ_FORCE_US 100000u  /* a submit's own work that starts a window */
+#define OQ_FORCE_FRAMES 16u
+#define OQ_FORCE_MAX 8u      /* windows a run */
+#define OQ_LONG_US 20000u    /* a dispatch told by itself */
+#define OQ_LONG_MAX 40u
+
+/* A submit took the GPU for own_us: the coming frames' dispatches are timed
+   one by one, to name the one that stalls. */
+static void oq_force(uint32_t qi, uint64_t own_us)
+{
+    if (own_us < OQ_FORCE_US || fp_queue(&g_nvn.queues[qi]) || g_oq.forced >= OQ_FORCE_MAX ||
+        g_fp.frame < g_oq.force_to + 2 * FP_RING) {
+        return; /* the last window is still being read */
+    }
+    g_oq.forced++;
+    g_oq.force_from = g_fp.frame + 1;
+    g_oq.force_to = g_oq.force_from + OQ_FORCE_FRAMES;
+    O2N_INFO("NVN stall: queue %u's work took the GPU %lu ms; its dispatches are timed one by one "
+             "in frames %lu-%lu (window %u of at most %u)",
+             qi + 1, (unsigned long)(own_us / 1000u), (unsigned long)g_oq.force_from,
+             (unsigned long)g_oq.force_to - 1, g_oq.forced, OQ_FORCE_MAX);
+}
+
+/* Whether frame `frame`'s dispatches are timed: with the diagnostics setting
+   those with pass timestamps; without it, with draw_timing, one in DS_EVERY,
+   away from the one ds_begin times draw by draw (the waits of oq_end would
+   be charged to its draws). */
+static bool oq_frame(uint64_t frame)
+{
+    if (frame >= g_oq.force_from && frame < g_oq.force_to) {
+        return true;
+    }
+    if (g_o2n_gfx.diagnostics) {
+        return !fp_control_slot(frame);
+    }
+    return g_o2n_gfx.draw_timing && frame % DS_EVERY == DS_EVERY / 4 && !fp_control_slot(frame);
+}
 
 /* Before a dispatch on queue q of shader `key`: true when it is timed (then
    oq_end follows it). */
 static bool oq_start(NvnQueueHost *q, uint64_t key)
 {
-    if (!g_fp.cpu || g_oq.failed || fp_queue(q) || fp_control(g_fp.frame)) {
+    if (!g_fp.cpu || g_oq.failed || fp_queue(q) || !oq_frame(g_fp.frame)) {
         return false;
     }
     if (!g_oq.cpu) {
@@ -35151,7 +36192,7 @@ static bool oq_start(NvnQueueHost *q, uint64_t key)
         g_oq.gpu = dkMemBlockGetGpuAddr(g_oq.mb);
         memset((void *)g_oq.cpu, 0, OQ_BLOCK);
         O2N_INFO("NVN: compute timing: dispatches on the queues that do not present are timed "
-                 "one by one in the frames with pass timestamps (up to %u a frame); the frame "
+                 "one by one in the timed frames (up to %u a frame); the frame "
                  "pacing summary lists them",
                  OQ_DISPATCHES);
     }
@@ -35187,7 +36228,7 @@ static void oq_end(NvnQueueHost *q)
 /* A dispatch that goes to the big-scratch queue. */
 static void oq_big(void)
 {
-    if (g_fp.cpu && !fp_control(g_fp.frame)) {
+    if (g_fp.cpu && oq_frame(g_fp.frame)) {
         g_oq.big++;
     }
 }
@@ -35195,7 +36236,7 @@ static void oq_big(void)
 /* Frame r, FP_LAG frames later. */
 static void oq_read(uint64_t r)
 {
-    if (!g_fp.cpu || fp_control(r)) {
+    if (!g_fp.cpu || !oq_frame(r)) {
         return;
     }
     g_oq.frames++;
@@ -35214,6 +36255,13 @@ static void oq_read(uint64_t r)
         uint8_t qn = g_oq.qn[fi][i];
         g_oq.ticks += t;
         g_oq.dispatches++;
+        if (gpu_us(t) >= OQ_LONG_US && g_oq.told < OQ_LONG_MAX) {
+            g_oq.told++;
+            O2N_INFO("NVN stall: frame %lu: compute shader %016lx (dispatch %u of %u, queue %u) "
+                     "took %lu ms",
+                     (unsigned long)r, (unsigned long)key, i + 1, g_oq.n[fi], (unsigned)qn,
+                     (unsigned long)(gpu_us(t) / 1000u));
+        }
         uint32_t j = 0;
         while (j < OQ_KEYS && g_oq.e[j].n && (g_oq.e[j].key != key || g_oq.e[j].qn != qn)) {
             j++;
@@ -35545,7 +36593,7 @@ static void fp_pass_log(uint64_t n)
                   : g_rcw_on                           ? "on"
                                                        : "off");
     {
-        /* The runtime heap (O2N_LAUNCHER_HEAP, 80 MiB): EVT133-135 reached it
+        /* The runtime heap (O2N_LAUNCHER_HEAP, 80 MiB then): EVT133-135 reached it
            in gameplay. */
         struct mallinfo mi = mallinfo();
         O2N_INFO("frame pacing: runtime heap %lu KiB from the system, %lu KiB in use, %lu KiB "
@@ -35956,6 +37004,168 @@ static void fp_clocks(uint32_t mhz[3])
                      ? (hz + 500000u) / 1000000u
                      : 0;
     }
+}
+
+/* cpu_mhz, gpu_mhz: sys-clk is often not applied (tests 117 to 119 ran at 1020 MHz, 42
+   ms of CPU a frame), so the runtime can ask for the clock itself. Only ever
+   up; what a clock tool set as fast or faster stays. If something keeps
+   putting it back, the runtime stops asking instead of fighting it. */
+#define CLK_BACK_MAX 20u
+typedef struct {
+    const char *name;     /* game.ini's */
+    uint32_t want, was;   /* Hz; found before ours */
+    uint32_t back;        /* times put back */
+    bool ours;
+} ClkKeep;
+static ClkKeep g_clk_keep[2] = {{.name = "cpu_mhz"}, {.name = "gpu_mhz"}}; /* as g_clk */
+static int g_clk_keep_focus = 1;
+static uint32_t g_clk_keep_lock;
+
+static uint32_t g_clk_gpu[2]; /* gpu_mhz, gpu_mhz_docked, in Hz */
+
+/* The console's own steps are multiples of 76.8 MHz: 460.8, 614.4, 768, 921.6. */
+static uint32_t gpu_hz(uint32_t mhz)
+{
+    return (mhz * 10u + 767u) / 768u * 76800000u;
+}
+
+void o2n_nvn_clocks_want(uint32_t cpu_mhz, uint32_t gpu_mhz, uint32_t gpu_mhz_docked)
+{
+    g_clk_keep[0].want = cpu_mhz * 1000000u;
+    g_clk_gpu[0] = gpu_hz(gpu_mhz);
+    g_clk_gpu[1] = gpu_mhz_docked ? gpu_hz(gpu_mhz_docked) : g_clk_gpu[0];
+    g_clk_keep[1].want = g_clk_gpu[0]; /* the first clk_mode sees a dock */
+}
+
+/* Under g_clk_keep_lock, before clk_apply: the GPU clock of the mode the
+   console is in. apm's performance mode (its session stays open, boot.c) is
+   the console's own answer, boost only with the dock's power; the game is
+   asked nothing, and may ask am late. */
+static void clk_mode(void)
+{
+    static int l_docked;
+    ClkKeep *k = &g_clk_keep[1];
+    if (g_clk_gpu[0] == g_clk_gpu[1]) {
+        return;
+    }
+    ApmPerformanceMode pm = ApmPerformanceMode_Invalid;
+    int docked = R_SUCCEEDED(apmGetPerformanceMode(&pm)) ? pm == ApmPerformanceMode_Boost
+                                                         : o2n_ipc_real_operation_mode() == 1;
+    if (docked == l_docked) {
+        return;
+    }
+    l_docked = docked;
+    const uint32_t old = k->want;
+    k->want = g_clk_gpu[docked];
+    k->back = 0;
+    g_clk_keep[0].back = 0;
+    u32 hz = 0;
+    Result rc = clkrstGetClockRate(&g_clk[1], &hz);
+    O2N_INFO("clocks: the console is %s now (%s): GPU %u MHz asked for, %u MHz found",
+             docked ? "docked" : "handheld", pm == ApmPerformanceMode_Invalid ? "am" : "apm",
+             k->want / 1000000u, hz / 1000000u);
+    /* Out of the dock with our docked clock still on: down at once. The clock
+       found before ours was the dock's, too fast to go back to at HOME. */
+    if (!docked && k->ours) {
+        k->was = 460800000u;
+        if (R_SUCCEEDED(rc) && hz > k->want + 1000000u && hz <= old + 1000000u) {
+            uint32_t to = k->want ? k->want : k->was;
+            rc = clkrstSetClockRate(&g_clk[1], to);
+            O2N_INFO("clocks: gpu_mhz: out of the dock, from %u to %u MHz (0x%x)", hz / 1000000u,
+                     to / 1000000u, rc);
+        }
+        k->ours = k->want != 0;
+    }
+}
+
+/* Under g_clk_keep_lock. */
+static void clk_apply(uint32_t i)
+{
+    ClkKeep *k = &g_clk_keep[i];
+    u32 hz = 0;
+    if (!k->want || R_FAILED(clkrstGetClockRate(&g_clk[i], &hz)) || !hz) {
+        return;
+    }
+    /* 1 MHz of room: the rate read back is the console's own step. */
+    const bool there = hz + 1000000u >= k->want;
+    if (g_clk_keep_focus != 1) {
+        if (k->ours) {
+            k->ours = false;
+            /* Only if it is still ours: the dock or a clock tool may have
+               set another since. */
+            if (there && hz <= k->want + 1000000u) {
+                Result rc = clkrstSetClockRate(&g_clk[i], k->was);
+                O2N_INFO("clocks: %s: out of focus, back to %u MHz (0x%x)", k->name,
+                         k->was / 1000000u, rc);
+            }
+        }
+        return;
+    }
+    if (there || k->back >= CLK_BACK_MAX) {
+        return;
+    }
+    if (k->ours && ++k->back >= CLK_BACK_MAX) {
+        O2N_INFO("clocks: %s: put back to %u MHz %u times; no longer asked for", k->name,
+                 hz / 1000000u, k->back);
+        k->ours = false;
+        return;
+    }
+    Result rc = clkrstSetClockRate(&g_clk[i], k->want);
+    u32 now = 0;
+    clkrstGetClockRate(&g_clk[i], &now);
+    if (R_FAILED(rc)) {
+        O2N_ERR("clocks: %s: %u MHz refused (0x%x); it stays at %u", k->name, k->want / 1000000u, rc,
+                now / 1000000u);
+        k->back = CLK_BACK_MAX; /* once is enough */
+        return;
+    }
+    k->was = hz;
+    k->ours = true;
+    O2N_INFO("clocks: %s: from %u to %u MHz (put back %u times so far)", k->name, hz / 1000000u,
+             now / 1000000u, k->back);
+}
+
+static bool clk_keeps(void)
+{
+    return g_clk_open && (g_clk_keep[0].want || g_clk_gpu[0] || g_clk_gpu[1]);
+}
+
+void o2n_nvn_clocks_keep(void)
+{
+    static uint64_t last; /* the supervisor's only */
+    uint64_t t = armGetSystemTick();
+    if (!clk_keeps() || (last && t - last < armNsToTicks(1000000000ull))) {
+        return;
+    }
+    last = t;
+    if (!__atomic_exchange_n(&g_clk_keep_lock, 1u, __ATOMIC_ACQUIRE)) {
+        clk_mode();
+        clk_apply(0);
+        clk_apply(1);
+        __atomic_store_n(&g_clk_keep_lock, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+void o2n_nvn_clocks_focus(int focus)
+{
+    if (!clk_keeps()) {
+        return;
+    }
+    __atomic_store_n(&g_clk_keep_focus, focus, __ATOMIC_RELAXED);
+    /* A game thread, between a reply and its reader: the message stays. */
+    uint8_t keep[0x100];
+    memcpy(keep, armGetTls(), sizeof(keep));
+    for (int i = 0; i < 100; i++) {
+        if (!__atomic_exchange_n(&g_clk_keep_lock, 1u, __ATOMIC_ACQUIRE)) {
+            clk_mode();
+            clk_apply(0);
+            clk_apply(1);
+            __atomic_store_n(&g_clk_keep_lock, 0u, __ATOMIC_RELEASE);
+            break;
+        }
+        svcSleepThread(100000);
+    }
+    memcpy(armGetTls(), keep, sizeof(keep));
 }
 
 /* The clocks now, for the supervisor's census (boot.c, every 10 s): the
@@ -36963,7 +38173,7 @@ static void fp_window_log(void)
              "images) %lu.%lu, for command memory %lu.%lu, in dkQueuePresentImage %lu.%lu, the "
              "rest is the copy; other submits waited %lu.%lu ms a frame for command memory; "
              "%lu KiB of command memory a frame (rings of %u KiB on the first queue, %u KiB on "
-             "the others)",
+             "the second)",
              X10(po), g_sc_nimg, X10(aq), X10(pw), X10(qp), X10(rw), (unsigned long)cm,
              RING_SLICES * RING_SLICE >> 10, RING_SLICES_SMALL * RING_SLICE >> 10);
     O2N_INFO("frame pacing: RomFS reads %lu.%lu ms, reclaim pauses %lu.%lu ms, fps_limit sleep "
@@ -37234,6 +38444,24 @@ static void fp_window_log(void)
 #undef X10
     o2n_up_window_log(n);
     o2n_fg_window_log(n);
+    if (g_fs_sent) {
+        O2N_INFO("frame pacing: frame generation: %lu pictures sent to the display (%u.%u a second), "
+                 "each frame's once the GPU was done, %lu.%lu ms after its present; %lu frames "
+                 "waited for",
+                 (unsigned long)g_fs_sent, g_fs_rate10 / 10u, g_fs_rate10 % 10u,
+                 (unsigned long)(g_fs_waits ? g_fs_wait_us / g_fs_waits / 1000u : 0),
+                 (unsigned long)(g_fs_waits ? g_fs_wait_us / g_fs_waits / 100u % 10u : 0),
+                 (unsigned long)g_fs_forced);
+        O2N_INFO("frame pacing: frame generation: pictures stay %d refresh(es); %u refreshes showed "
+                 "the picture before again; frames were done %d ms before they were due (least %d); "
+                 "%u of %u looks at the display moved its model",
+                 (int)g_fs_scr.hold, g_fs_scr.again,
+                 (int)(g_fs_leads ? g_fs_lead_sum / (float)g_fs_leads : 0.0f), (int)g_fs_lead_min,
+                 g_fs_scr.off, g_fs_scr.shown);
+        g_fs_scr.again = g_fs_scr.off = g_fs_scr.shown = g_fs_leads = 0;
+        g_fs_lead_sum = 0.0f;
+        g_fs_sent = g_fs_waits = g_fs_wait_us = g_fs_forced = 0;
+    }
     fp_pass_log(n);
     oq_log();
     fp_texel_sites_log(n);
@@ -37572,6 +38800,9 @@ static void fp_read(uint64_t r)
         g_fp.w.gap_split += gs;
         g_fp.w.gap_split_un += gsu;
         g_fp.w.gap_submit += gb;
+        const uint64_t wall = g_fp.gap_r && g_fp.gap_r + 1 == r && g_fp.gap_end && end > g_fp.gap_end
+                                  ? fp_gpu_us(end - g_fp.gap_end)
+                                  : 0;
         if (g_fp.gap_r && g_fp.gap_r + 1 == r && g_fp.gap_end && first >= g_fp.gap_end) {
             g_fp.w.edge_n++;
             g_fp.w.gap_edge += first - g_fp.gap_end;
@@ -37586,6 +38817,12 @@ static void fp_read(uint64_t r)
             g_fp.w.inst_busy += busy;
         }
         g_fp.w.busy += busy;
+        if (g_fp.tpm) {
+            const uint64_t us = fp_gpu_us(busy);
+            o2n_menu_gpu_frame(us < UINT32_MAX ? (uint32_t)us : UINT32_MAX);
+            tune_frame(us < UINT32_MAX ? (uint32_t)us : UINT32_MAX,
+                       wall < UINT32_MAX ? (uint32_t)wall : 0);
+        }
         if (nvn_ft_active()) {
             /* For the frame trace: whether a traced frame waited on the GPU. */
             const uint64_t gus = fp_gpu_us(busy);
@@ -40129,6 +41366,10 @@ static void post_note_waiting(void)
 bool o2n_nvn_post_step(void)
 {
     NvnPost *p = &g_nvn_post;
+    if (fs_ready()) {
+        fs_step();
+        return true;
+    }
     /* A present that waits for a swapchain image runs once one is free. */
     if (pp_ready()) {
         pp_run();
@@ -41099,7 +42340,9 @@ static uint32_t service_call(NvnCall *c)
         r = g_nvn.dev ? o2n_nvn_cstest(g_nvn.dev) : k_fail;
         break;
     case NC_GPU_BENCH:
-        if (g_nvn.dev) {
+        if (g_nvn.dev && c->a[0] == 2) {
+            o2n_nvn_mesh_bench(g_nvn.dev);
+        } else if (g_nvn.dev) {
             o2n_nvn_bench(g_nvn.dev, c->a[0] != 0);
         }
         r = g_nvn.dev ? 0 : k_fail;
@@ -41222,19 +42465,22 @@ static bool gpu_pend_get(uint32_t k, uint64_t *lo, uint64_t *hi)
 }
 
 /* A pool whose memory the GPU may see other than through its windows'
-   blocks, or that the runtime itself depends on: kept out whole. */
-static bool gpu_pool_whole(const NvnPoolHost *h)
+   blocks, or that the runtime itself depends on: kept out whole. parts: a
+   gpu_pool_parts pool is asked about as what it is, one with window blocks
+   only, and not as the shader code pool its flag makes it. */
+static bool gpu_pool_whole(const NvnPoolHost *h, bool parts)
 {
     uint64_t a = (uint64_t)(uintptr_t)h->cpu;
     return __atomic_load_n(&h->mb, __ATOMIC_ACQUIRE) != NULL ||
-           (h->flags & (NVN_POOL_PHYSICAL | NVN_POOL_VIRTUAL | NVN_POOL_SHADER_CODE)) ||
+           (h->flags & (NVN_POOL_PHYSICAL | NVN_POOL_VIRTUAL |
+                        (parts ? 0u : NVN_POOL_SHADER_CODE))) ||
            h->alias || h->vp || __atomic_load_n(&h->cmdmem, __ATOMIC_RELAXED) ||
            (a & 0xFFF) || (h->size & 0xFFF);
 }
 
 /* Calls fn for the parts of pool h in [lo, hi) the GPU may read (all of it
    for gpu_pool_whole); stops at the first hit when fn returns true. */
-static bool gpu_pool_parts(const NvnPoolHost *h, uint64_t lo, uint64_t hi,
+static bool gpu_pool_parts(const NvnPoolHost *h, bool parts, uint64_t lo, uint64_t hi,
                            bool (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
 {
     uint64_t base = (uint64_t)(uintptr_t)h->cpu, end = base + h->size;
@@ -41248,7 +42494,7 @@ static bool gpu_pool_parts(const NvnPoolHost *h, uint64_t lo, uint64_t hi,
         return false;
     }
     NvnRange **win = __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
-    if (gpu_pool_whole(h)) {
+    if (gpu_pool_whole(h, parts)) {
         return fn(ctx, base, h->size);
     }
     if (!win) {
@@ -41286,7 +42532,8 @@ static bool gpu_span_fwd(void *ctx, uint64_t addr, uint64_t size)
    packing takes plain memory only (pack.c plain_chunk). */
 static bool pack_parts(const NvnPoolHost *h)
 {
-    return g_pack_pools && !gpu_pool_whole(h) &&
+    const bool parts = g_pack_parts && __atomic_load_n(&h->parts, __ATOMIC_ACQUIRE);
+    return g_pack_pools && !gpu_pool_whole(h, parts) &&
            o2n_commit_inside(&g_o2n_commit, (uint64_t)(uintptr_t)h->cpu);
 }
 
@@ -41303,7 +42550,7 @@ void o2n_nvn_pool_spans_pack(void (*fn)(void *ctx, uint64_t addr, uint64_t size)
         }
         if (pack_parts(h)) {
             GpuSpanFwd f = {fn, ctx};
-            (void)gpu_pool_parts(h, 0, UINT64_MAX, gpu_span_fwd, &f);
+            (void)gpu_pool_parts(h, g_pack_parts && h->parts, 0, UINT64_MAX, gpu_span_fwd, &f);
             continue;
         }
         fn(ctx, (uint64_t)(uintptr_t)h->cpu, h->size);
@@ -41351,7 +42598,7 @@ void o2n_nvn_gpu_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void
     for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
         const NvnPoolHost *h = &g_nvn.pools[s - 1];
         if (h->used && h->cpu && h->size) {
-            (void)gpu_pool_parts(h, 0, UINT64_MAX, gpu_span_fwd, &f);
+            (void)gpu_pool_parts(h, false, 0, UINT64_MAX, gpu_span_fwd, &f);
         }
     }
     o2n_nvn_kept_spans(fn, ctx);
@@ -41399,7 +42646,7 @@ bool o2n_nvn_gpu_held(uint64_t addr, uint64_t size, bool *pool)
             continue;
         }
         *pool = true;
-        if (gpu_pool_parts(h, addr, hi, gpu_hit, NULL)) {
+        if (gpu_pool_parts(h, false, addr, hi, gpu_hit, NULL)) {
             return true;
         }
     }
@@ -42154,6 +43401,15 @@ static void arena_log(void)
                   : g_code_ahead_mode == O2N_CODE_AHEAD_HALF ? "half"
                                                              : "on",
                   g_code_small_on ? "on" : "off");
+    if (g_code_keep) {
+        O2N_INFO("memory: shader_code_keep_mib %u: the code of %lu shaders (%lu MiB) made room in "
+                 "%lu goes, %lu came back in %lu ms; %lu KiB of room now",
+                 g_code_keep >> 20, (unsigned long)g_code_outs, MIB(g_code_out_bytes),
+                 (unsigned long)g_code_scans, (unsigned long)g_code_backs,
+                 (unsigned long)(armTicksToNs(g_code_back_ticks) / 1000000ull),
+                 (unsigned long)(g_code_room.bytes >> 10));
+    }
+    own_sites_log();
 }
 
 /* Supervisor thread, at each status tick: reads the pool table and the census

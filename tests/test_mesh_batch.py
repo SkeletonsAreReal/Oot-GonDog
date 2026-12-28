@@ -129,8 +129,8 @@ FAULTS={
     'no wait after the light step':
         ('mb_wait(b->cb[MB_LIGHT], DkBarrier_Primitives, false);',''),
     'no wait before the light step of a draw that runs alone':
-        ('            shader_inval(cb, DkBarrier_Full, 0);\n            dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &blpar, 1);',
-         '            dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &blpar, 1);'),
+        ('            shader_inval(cb, DkBarrier_Full, 0);\n            mesh_bind_params(cb, &blpar);',
+         '            mesh_bind_params(cb, &blpar);'),
     'the notes come round inside a batch':
         ('    if (m->used + skip + size > ML_BYTES) {','    if (false) {'),
     'no wait between a held-back room and the meshfix run that reads it (gpu_mesh_cond_ind, alone)':
@@ -166,6 +166,10 @@ class MeshBatch(unittest.TestCase):
         return binary
 
     SANE=('-fsanitize=address,undefined','-fno-omit-frame-pointer')
+    # Without the sanitizers' libraries: the model's own checks alone.
+    if subprocess.run(['cc','-xc','-','-fsanitize=address,undefined','-o','/dev/null'],input='int main(void){return 0;}',
+                      text=True,capture_output=True).returncode:
+        SANE=()
 
     def run_one(self,binary,*args):
         return subprocess.run([str(binary),*map(str,args)],capture_output=True,text=True,timeout=600)
@@ -173,7 +177,7 @@ class MeshBatch(unittest.TestCase):
     def test_every_step_sees_the_same_in_a_batch(self):
         with tempfile.TemporaryDirectory() as directory:
             binary=self.build(directory,'sane',source(),*self.SANE)
-            for seed in range(1,7):
+            for seed in range(1,31):
                 result=self.run_one(binary,seed,60)
                 self.assertEqual(result.returncode,0,result.stdout[-4000:]+result.stderr[-4000:])
                 self.assertIn('mesh batch passed',result.stdout)

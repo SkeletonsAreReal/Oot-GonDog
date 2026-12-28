@@ -1557,8 +1557,10 @@ static void supervise(Handle game_thread)
         __atomic_store_n(&g_sup_step_t0, armGetSystemTick(), __ATOMIC_RELAXED);
         g_sup_step = "wait";
         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
+            o2n_nvn_clocks_focus(3); /* the clocks back before the end */
             break;
         }
+        o2n_nvn_clocks_keep();
         /* A thread still waits for memory: no long rest before the next pass. */
         uint64_t wait = __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE)
                             ? O2N_COMMIT_OOM_WAIT_NS
@@ -1890,6 +1892,7 @@ static uint64_t uptime_ms(void)
 static void focus_changed(int focus)
 {
     uint32_t op;
+    o2n_nvn_clocks_focus(focus);
     if (focus != 3 || !o2n_gfx_service_handle() || o2n_gfx_busy(&op)) {
         if (focus == 2 || focus == 3) {
             o2n_logfile_request_sync();
@@ -2355,9 +2358,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->memory_warp_bad_line) {
         FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on, "
              "off, urgent or auto, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024, "
+             "memory_pack_keep MiB, 0 or 96 to 256, memory_pack_core3 on or off, "
              "memory_pack_card_piece_kib KiB, 0 or 64 to 2048 in steps of 64, "
              "memory_pack_card_layout log or scatter, memory_pack_card_read page or blob, "
-             "memory_pack_card_readahead pages, 0 to 15, memory_pack_card_warm and memory_pack_pools on or off",
+             "memory_pack_card_readahead pages, 0 to 15, memory_pack_card_warm, memory_pack_card_gather, memory_pack_card_near, memory_pack_pools and memory_pack_parts on or off",
              O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
     if (gi->memory_used_trim_bad_line) {
@@ -2469,7 +2473,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (gi->menu_bad_line) {
         FAIL("%s line %u: live is @<option> 0x<offset 804 to ffc> 0x<value>, quality is <name> and "
-             "up to %u options of groups declared above it",
+             "up to %u options of groups declared above it, mod is @<option> <pack>",
              O2N_GAME_INFO_NAME, gi->menu_bad_line, O2N_MENU_ROWS);
     }
     if (gi->skip_bad_line) {
@@ -3525,6 +3529,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     o2n_nvn_set_mesh_hidden(gi->mesh_hidden, gi->mesh_hidden_keys, gi->mesh_hidden_n);
     o2n_nvn_set_mesh_light(gi->mesh_light);
+    o2n_nvn_set_queue_prio(gi->gpu_queue_prio);
+    o2n_nvn_set_gpu_tune(gi->gpu_tune);
+    o2n_nvn_set_gpu_mesh_bench(gi->gpu_mesh_bench);
     if (gi->mesh_light != O2N_MESH_LIGHT_OFF) {
         O2N_INFO("%s: those mesh shaders work out the light of seen vertices in a dispatch of its own "
                  "(gpu_mesh_light %s)", O2N_GAME_INFO_NAME,
@@ -3605,6 +3612,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("memory: a small GPU map that fits above 4 MiB free is made at once instead of "
                  "waiting for the headroom (gpu_map_quick)");
     }
+    o2n_nvn_set_guard(gi->gpu_guard);
     o2n_nvn_set_mesh_learn_room(gi->mesh_learn_room);
     if (gi->mesh_learn_room) {
         O2N_INFO("NVN: batched mesh draws take the mesh ring room their shaders used of late "
@@ -3628,6 +3636,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib);
     o2n_nvn_set_code_ahead(gi->shader_code_ahead, gi->shader_code_small);
+    o2n_nvn_set_code_keep(gi->shader_code_keep_mib);
     o2n_nvn_set_queue_scratch(gi->queue_scratch_kib);
     if (!gi->shader_code_ahead) {
         O2N_INFO("NVN: shader_code_ahead off: a shader load makes the next code block itself");
@@ -4001,6 +4010,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             (int)sizeof(ovl)) {
             o2n_romfs_overlay_start(ovl);
         }
+        const char *packs[O2N_MOD_MAX];
+        uint32_t npacks = 0;
+        for (uint32_t i = 0; i < gi->mod_n; i++) {
+            if (o2n_option_on(gi, cfg, gi->mod[i].opt - 1u, NULL)) {
+                packs[npacks++] = gi->mod[i].pack;
+            }
+        }
+        o2n_romfs_mods_start(g_b.dump.dir, packs, npacks);
     }
     o2n_dlc_start(g_b.dump.dir);
     o2n_logfile_pump();
@@ -4047,8 +4064,16 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_packcard_set_piece(gi->memory_pack_card_piece_kib);
         o2n_pack_card_layout(gi->memory_pack_card_layout, gi->memory_pack_card_read,
                              gi->memory_pack_card_readahead, gi->memory_pack_card_warm);
+        o2n_pack_set_card_gather(gi->memory_pack_card_gather);
+        o2n_pack_set_card_near(gi->memory_pack_card_near);
         o2n_reclaim_set_burst(gi->memory_pack_burst);
         o2n_reclaim_set_card_below(gi->memory_pack_card_below_mib);
+        o2n_reclaim_set_keep(gi->memory_pack_keep_mib);
+        const bool core3 = o2n_reclaim_set_core3(gi->memory_pack_core3);
+        O2N_INFO("%s: memory_pack_core3 %s", O2N_GAME_INFO_NAME,
+                 core3                    ? "on (memory is read and compressed on core 3 first)"
+                 : gi->memory_pack_core3 ? "on, but this title may not use core 3"
+                                         : "off");
         /* The fork's memory paths (LZ4 packing, memory_pack_card,
            memory_oom_wait) and upstream's heap aliases and critical-section
            fault helpers exclude each other. The aliases show the heap from
@@ -4100,6 +4125,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      gi->memory_pack_card_below_mib
                          ? " (in play the card is written only with less free)"
                          : " (the card is written ahead of need)");
+            O2N_INFO("%s: memory_pack_keep %u MiB%s", O2N_GAME_INFO_NAME, gi->memory_pack_keep_mib,
+                     gi->memory_pack_keep_mib ? " (kept free in play; hot chunks left longer)" : "");
             O2N_INFO("%s: memory_pack_card_piece_kib %u%s", O2N_GAME_INFO_NAME,
                      gi->memory_pack_card_piece_kib,
                      gi->memory_pack_card_piece_kib
@@ -4122,6 +4149,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             o2n_nvn_gpu_pools_on(gi->zram_pools && alias);
             const bool pack_pools = gi->memory_pack_pools && packer == O2N_PACKER_LZ4;
             o2n_nvn_pack_pools_on(pack_pools);
+            o2n_nvn_pack_parts_on(pack_pools && gi->memory_pack_parts);
             if (gi->memory_pack_pools) {
                 O2N_INFO("%s: memory_pack_pools %s", O2N_GAME_INFO_NAME,
                          pack_pools ? "on (pool memory no GPU block maps is packed too)"
@@ -4235,6 +4263,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_saltynx_find();
     perf_profile(cfg, gi); /* needs sm, which closes below */
     o2n_nvn_clocks_open(); /* needs sm, which closes below */
+    o2n_nvn_clocks_want(gi->cpu_mhz, gi->gpu_mhz, gi->gpu_mhz_docked);
     boost_threads(); /* needs sm too */
     boot_step("closing the launcher's applet");
     __nx_applet_exit_mode = 2;

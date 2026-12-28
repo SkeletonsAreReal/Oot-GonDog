@@ -145,6 +145,32 @@ int main(int argc, char **argv)
                    "memory_pack_card_below = 160\n");
     CHECK(gi->memory_pack_card_below_mib == 160 && !gi->memory_warp_bad_line);
     free(gi);
+    /* memory_pack_keep, and the card's limits with it. */
+    gi = load(dir, "memory_pack_keep = 160\n");
+    CHECK(gi->memory_pack_keep_mib == 160 && !gi->memory_warp_bad_line);
+    CHECK(!gi->memory_pack_core3);
+    gi = load(dir, "memory_pack_core3 = on\n");
+    CHECK(gi->memory_pack_core3 && !gi->memory_warp_bad_line);
+    gi = load(dir, "memory_pack_core3 = 3\n");
+    CHECK(!gi->memory_pack_core3 && gi->memory_warp_bad_line == 1);
+    gi = load(dir, "memory_pack_keep = 257\n");
+    CHECK(!gi->memory_pack_keep_mib && gi->memory_warp_bad_line == 1);
+    gi = load(dir, "memory_pack_keep = 95\n");
+    CHECK(gi->memory_warp_bad_line == 1);
+    {
+        const uint64_t M = 1ull << 20;
+        uint64_t to = 0;
+        CHECK(o2n_card_when_keep(160 * M, 160 * M, false, true, 160 * M, &to) == O2N_CARD_AHEAD);
+        CHECK(o2n_card_when_keep(320 * M, 160 * M, false, true, 160 * M, &to) == O2N_CARD_REST);
+        CHECK(o2n_card_when_keep(159 * M, 160 * M, false, true, 160 * M, &to) == O2N_CARD_SHORT);
+        CHECK(to == 224 * M);
+        /* No memory found, in play, and without the key: as before. */
+        CHECK(o2n_card_when_keep(300 * M, 160 * M, true, true, 160 * M, &to) == O2N_CARD_SHORT);
+        CHECK(to == 384 * M);
+        CHECK(o2n_card_when_keep(200 * M, 160 * M, false, false, 160 * M, &to) == O2N_CARD_REST);
+        CHECK(o2n_card_when_keep(255 * M, 160 * M, false, true, 0, &to) == O2N_CARD_SHORT);
+    }
+
     gi = load(dir, "memory_pack_card_below = 0\n"
                    "memory_pack_card_below = 95\n"); /* line 2 */
     CHECK(!gi->memory_pack_card_below_mib && gi->memory_warp_bad_line == 2);
@@ -170,6 +196,10 @@ int main(int argc, char **argv)
     gi = load(dir, "shader_code_ahead = half\n");
     CHECK(gi->shader_code_ahead == 1 && !gi->mem_bad_line);
     free(gi);
+    gi = load(dir, "shader_code_keep_mib = 56\n");
+    CHECK(gi->shader_code_keep_mib == 56 && !gi->mem_bad_line);
+    gi = load(dir, "shader_code_keep_mib = 8\n"); /* too few */
+    CHECK(!gi->shader_code_keep_mib && gi->mem_bad_line == 1);
     gi = load(dir, "shader_code_small = off\n");
     CHECK(!gi->shader_code_small && !gi->mem_bad_line);
     free(gi);
@@ -222,6 +252,14 @@ int main(int argc, char **argv)
     gi = load(dir, "memory_pack_card_layout = sequential\n");
     CHECK(gi->memory_pack_card_layout == 1 && gi->memory_warp_bad_line == 1);
     free(gi);
+    gi = load(dir, "memory_pack_card_gather = on\n");
+    CHECK(gi->memory_pack_card_gather && !gi->memory_warp_bad_line);
+    gi = load(dir, "memory_pack_card_near = on\n");
+    CHECK(gi->memory_pack_card_near && !gi->memory_warp_bad_line);
+    gi = load(dir, "memory_pack_card_near = 3\n");
+    CHECK(!gi->memory_pack_card_near && gi->memory_warp_bad_line == 1);
+    gi = load(dir, "memory_pack_card_gather = 1\n");
+    CHECK(!gi->memory_pack_card_gather && gi->memory_warp_bad_line == 1);
     gi = load(dir, "memory_pack_card_warm = maybe\n");
     CHECK(gi->memory_pack_card_warm && gi->memory_warp_bad_line == 1);
     free(gi);
@@ -636,6 +674,16 @@ int main(int argc, char **argv)
                    "caller_priority = 44\n"); /* line 5 */
     CHECK(gi->readback_cached == 1 && gi->readback_cached_bad_line == 2);
     CHECK(gi->caller_prio_own == 0 && gi->caller_prio_bad_line == 5);
+    free(gi);
+
+    gi = load(dir, "gpu_mhz = 614\n");
+    CHECK(gi->gpu_mhz == 614 && !gi->gpu_mhz_docked && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_mhz = 614\ngpu_mhz_docked = 921\n");
+    CHECK(gi->gpu_mhz == 614 && gi->gpu_mhz_docked == 921 && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_mhz_docked = 1267\n");
+    CHECK(!gi->gpu_mhz_docked && gi->mem_bad_line == 1);
     free(gi);
 
     if (g_fail) {

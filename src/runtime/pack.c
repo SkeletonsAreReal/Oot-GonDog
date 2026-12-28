@@ -659,6 +659,13 @@ static uint32_t g_burst_s; /* when a burst last packed (seconds), 0 never */
 /* The hot guard (o2n/packpolicy.h): a burst leaves chunks that came back hot. */
 static bool g_hot_guard = true;
 
+static bool g_hot_longer; /* memory_pack_keep */
+
+void o2n_pack_set_hot_longer(bool on)
+{
+    g_hot_longer = on;
+}
+
 void o2n_pack_set_hot_guard(bool on)
 {
     g_hot_guard = on;
@@ -700,7 +707,8 @@ bool o2n_pack_candidate(uint64_t chunk)
         return false;
     }
     const uint32_t since = (int32_t)(t - w.s->back_s) > 0 ? t - w.s->back_s : 0;
-    if (o2n_pack_burst_takes(since, n, w.s->hot, g_hot_guard)) {
+    if (o2n_pack_burst_takes(since, n, w.s->hot, g_hot_guard) &&
+        !(g_hot_guard && g_hot_longer && o2n_pack_hot_held(since, n, w.s->hot))) {
         return true;
     }
     g_st.guard_held += g_hot_guard && o2n_pack_burst_takes(since, n, w.s->hot, false);
@@ -1079,6 +1087,86 @@ static uint32_t card_run_in(uint64_t p)
     return rc;
 }
 
+static bool g_near;
+static O2nNear g_near_now;
+static uint64_t g_near_reads, g_near_pages, g_near_chunks, g_near_used, g_near_ticks;
+
+void o2n_pack_set_card_near(bool on)
+{
+    g_near = on;
+}
+
+/* unchecked[] of a page that came along (o2n_pstore_read_end sets 1). */
+#define NEAR_PAGE 2u
+
+/* Locked. The chunk of slot s, pages pa..pb of the store, is to be read from
+   the card: with the chunks after it in the game's memory that are on the
+   card only, in pages in a row with its own in the store and the file, all of
+   them come in one read. Nothing if there are none, or no memory for it. */
+static uint32_t near_in(uint64_t chunk, uint64_t pa, uint64_t pb)
+{
+    if (!o2n_near_on(&g_near_now, now_s())) {
+        return 0;
+    }
+    for (uint64_t p = pa; p <= pb; p++) {
+        if (g_room.mapped[p] != O2N_PSTORE_CARD) {
+            return 0;
+        }
+    }
+    if (pb > pa && o2n_pstore_off(&g_room, pb) != o2n_pstore_off(&g_room, pa) + 1) {
+        return 0;
+    }
+    uint64_t lo = pa, hi = pb;
+    uint32_t more = 0;
+    for (uint32_t k = 1; k <= O2N_NEAR_CHUNKS; k++) {
+        Where w;
+        if (!where(chunk + k * CHUNK, false, &w) || !bit_get(w.bits, w.idx) || !w.s->ref ||
+            !on_card(w.s)) {
+            break;
+        }
+        const uint64_t from = (uint64_t)(w.s->ref - 1) * UNIT;
+        const uint64_t a = from / CHUNK;
+        const uint64_t b = (from + (blob_bytes(w.s) + UNIT - 1u) / UNIT * UNIT - 1) / CHUNK;
+        const uint64_t nlo = a < lo ? a : lo, nhi = b > hi ? b : hi;
+        bool row = nhi - nlo < O2N_NEAR_PAGES;
+        for (uint64_t p = nlo; p <= nhi && row; p++) {
+            row = g_room.mapped[p] == O2N_PSTORE_CARD &&
+                  (p == nlo || o2n_pstore_off(&g_room, p) == o2n_pstore_off(&g_room, p - 1) + 1);
+        }
+        if (!row) {
+            break;
+        }
+        lo = nlo;
+        hi = nhi;
+        more++;
+    }
+    const uint32_t n = (uint32_t)(hi - lo + 1);
+    if (!more || !room_for_run(n) || !o2n_pstore_read_begin(&g_room, lo, n)) {
+        return 0;
+    }
+    uint64_t got = 0;
+    const u64 t0 = armGetSystemTick();
+    const uint32_t rc = o2n_packcard_read(o2n_pstore_off(&g_room, lo) * CHUNK,
+                                          (void *)(uintptr_t)(g_store + lo * CHUNK), n * CHUNK, &got);
+    const u64 took = armGetSystemTick() - t0;
+    const bool ok = !rc && got == (uint64_t)n * CHUNK;
+    count_read(got, took);
+    g_room.now = now_s();
+    o2n_pstore_read_end(&g_room, lo, n, ok);
+    if (!ok) {
+        return rc ? rc : 0xffffu;
+    }
+    for (uint64_t p = lo; p <= hi; p++) {
+        g_room.unchecked[p] = NEAR_PAGE;
+    }
+    g_near_reads++;
+    g_near_pages += n;
+    g_near_chunks += more;
+    g_near_ticks += took;
+    o2n_near_brought(&g_near_now, more, g_room.now);
+    return 0;
+}
+
 /* Locked. The chunk of slot s into g_card_out, page by page of the store from
    the card or from memory, and checked: for a chunk on the card only, and for
    one in a page read back whole and not checked yet. With
@@ -1105,7 +1193,10 @@ static bool card_fetch(uint64_t chunk, const Slot *s, bool again)
     const uint64_t pa = from / CHUNK, pb = (from + size - 1) / CHUNK;
     uint32_t rc = 0;
     bool read_alone = false;
-    const uint64_t runs = g_st.card_runs;
+    const uint64_t runs = g_st.card_runs, nears = g_near_reads;
+    if (g_near && !again && !g_testing && g_room.unchecked) {
+        rc = near_in(chunk, pa, pb);
+    }
     if (g_card_read == O2N_PACK_READ_PAGE && !again) {
         for (uint64_t p = pa; p <= pb && !rc; p++) {
             rc = g_room.mapped[p] == O2N_PSTORE_CARD ? card_run_in(p) : 0;
@@ -1146,7 +1237,12 @@ static bool card_fetch(uint64_t chunk, const Slot *s, bool again)
     }
     if (!rc && unpack(s, g_card_in, g_card_out) && hash64k(g_card_out) == s->seen) {
         g_card_have = chunk;
-        g_st.card_hits += !read_alone && !again && g_st.card_runs == runs;
+        g_st.card_hits += !read_alone && !again && g_st.card_runs == runs && g_near_reads == nears;
+        if (!read_alone && !again && g_near_reads == nears && g_room.unchecked &&
+            g_room.unchecked[pa] == NEAR_PAGE) {
+            g_near_used++;
+            g_near_now.used++;
+        }
         return true;
     }
     /* Pages read back whole that hold it are not to be trusted: back to the
@@ -2051,8 +2147,119 @@ static uint32_t each_packed(uint64_t addr, uint64_t size, bool whole,
     return 0;
 }
 
+static bool g_gather;
+static struct {
+    uint64_t reads, pages, chunks, ticks, no_room, failed;
+} g_ga;
+
+void o2n_pack_set_card_gather(bool on)
+{
+    g_gather = on;
+}
+
+/* What o2n_pack_gather collects (under the lock). */
+#define GATHER_WANT 256u
+static uint32_t g_ga_want[GATHER_WANT];
+static uint8_t g_ga_cnt[GATHER_WANT];
+static uint32_t g_ga_n;
+
+/* n: 1 for the page a chunk starts in, 0 for the one it goes on into. */
+static void gather_page(uint64_t p, uint8_t n)
+{
+    if (g_room.mapped[p] != O2N_PSTORE_CARD) {
+        return;
+    }
+    uint32_t i = g_ga_n;
+    while (i && g_ga_want[i - 1] > p) {
+        i--;
+    }
+    if (i && g_ga_want[i - 1] == p) {
+        g_ga_cnt[i - 1] += g_ga_cnt[i - 1] < 255 ? n : 0;
+        return;
+    }
+    if (g_ga_n == GATHER_WANT) {
+        return;
+    }
+    for (uint32_t k = g_ga_n; k > i; k--) {
+        g_ga_want[k] = g_ga_want[k - 1];
+        g_ga_cnt[k] = g_ga_cnt[k - 1];
+    }
+    g_ga_want[i] = (uint32_t)p;
+    g_ga_cnt[i] = n;
+    g_ga_n++;
+}
+
+static uint32_t gather_one(uint64_t chunk)
+{
+    Where w;
+    if (where(chunk, false, &w) && bit_get(w.bits, w.idx) && w.s->ref && on_card(w.s)) {
+        const uint64_t from = (uint64_t)(w.s->ref - 1) * UNIT;
+        const uint64_t pa = from / CHUNK;
+        const uint64_t pb = (from + (blob_bytes(w.s) + UNIT - 1u) / UNIT * UNIT - 1) / CHUNK;
+        gather_page(pa, 1);
+        if (pb != pa) {
+            gather_page(pb, 0);
+        }
+    }
+    return 0;
+}
+
+void o2n_pack_gather(uint64_t addr, uint64_t size)
+{
+    if (!g_gather || !g_on || !g_card_pages || !g_room.unchecked || size < 2 * CHUNK ||
+        size > (64ull << 20)) {
+        return;
+    }
+    /* No waits in a preemption-free section; the thread may stand between
+       filling its message buffer and sending it (card_fetch). */
+    volatile uint16_t *dis = (volatile uint16_t *)((uint8_t *)armGetTls() + 0x100);
+    if (dis[0] || dis[1]) {
+        return;
+    }
+    uint64_t kept[0x100 / 8];
+    volatile uint64_t *msg = (volatile uint64_t *)armGetTls();
+    for (uint32_t k = 0; k < 0x100 / 8; k++) {
+        kept[k] = msg[k];
+    }
+    lock();
+    g_ga_n = 0;
+    (void)each_packed(addr, size, false, gather_one);
+    uint32_t i = 0, pages = 0, chunks = 0;
+    uint64_t lo = 0;
+    while (o2n_pstore_gather(&g_room, g_ga_want, g_ga_cnt, g_ga_n, &i, O2N_PACK_GATHER_PAGES, &lo,
+                             &pages, &chunks)) {
+        if (!room_for_run(pages) || !o2n_pstore_read_begin(&g_room, lo, pages)) {
+            g_ga.no_room++;
+            break; /* one by one, as without the switch */
+        }
+        uint64_t got = 0;
+        const u64 t0 = armGetSystemTick();
+        const uint32_t rc =
+            o2n_packcard_read(o2n_pstore_off(&g_room, lo) * CHUNK,
+                              (void *)(uintptr_t)(g_store + lo * CHUNK), pages * CHUNK, &got);
+        const u64 took = armGetSystemTick() - t0;
+        const bool ok = !rc && got == (uint64_t)pages * CHUNK;
+        count_read(got, took);
+        g_room.now = now_s();
+        o2n_pstore_read_end(&g_room, lo, pages, ok);
+        if (!ok) {
+            g_ga.failed++;
+            break;
+        }
+        g_ga.reads++;
+        g_ga.pages += pages;
+        g_ga.chunks += chunks;
+        g_ga.ticks += took;
+    }
+    unlock();
+    for (uint32_t k = 0; k < 0x100 / 8; k++) {
+        msg[k] = kept[k];
+    }
+}
+
 uint32_t o2n_pack_restore_range(uint64_t addr, uint64_t size)
 {
+    o2n_pack_gather(addr, size);
     return each_packed(addr, size, false, o2n_pack_restore_one);
 }
 
@@ -2268,6 +2475,20 @@ static void card_log(bool final)
                   (unsigned long)g_st.card_unread, (unsigned long)g_st.card_run_skipped,
                   (unsigned long)g_st.card_backs, (unsigned long)g_st.card_young_backs,
                   O2N_PACK_YOUNG_S, (unsigned long)g_st.warm_packs);
+    if (g_near) {
+        O2N_INFO("memory pack card: neighbours read along (memory_pack_card_near): %lu reads of "
+                 "%lu pages in %lu ms brought %lu more chunks, %lu came back from them; it rested "
+                 "%u times",
+                 (unsigned long)g_near_reads, (unsigned long)g_near_pages, ms_of(g_near_ticks),
+                 (unsigned long)g_near_chunks, (unsigned long)g_near_used, g_near_now.rests);
+    }
+    if (g_gather) {
+        O2N_INFO("memory pack card: gathered before ranges came back (memory_pack_card_gather): "
+                 "%lu reads of %lu pages for %lu chunks in %lu ms; %lu stopped for want of memory, "
+                 "%lu failed",
+                 (unsigned long)g_ga.reads, (unsigned long)g_ga.pages, (unsigned long)g_ga.chunks,
+                 ms_of(g_ga.ticks), (unsigned long)g_ga.no_room, (unsigned long)g_ga.failed);
+    }
 }
 
 void o2n_pack_log(bool final)

@@ -62,6 +62,34 @@ typedef struct {
 } O2nGmemIndex;
 void o2n_gmem_index(uint32_t *words, O2nGmemIndex *stats);
 
+/* A third index, behind the table's words (o2n_wait.py's quick lookup): an
+ * address's range in ONE read. The index above takes a read for the hint, one
+ * for each halving step (up to 9 in Zelda: 43 % of its 2 MiB chunks hold
+ * several ranges) and one for the row, each waiting for the one before.
+ *
+ * Sets of two entries of two words. First O2N_GMEM_QPAGE sets by 64 KiB page,
+ * then O2N_GMEM_QCHUNK sets by 2 MiB chunk. A chunk's largest range goes by
+ * chunk (by page if its set is full), its others by page; a page's entry is
+ * looked at first. With n the page's or chunk's number, t = n >> 14 (pages)
+ * or n >> 11 (chunks), its set is (n ^ t * O2N_GMEM_QMIX) & (sets - 1).
+ *   word 0: (host - start) >> 12, 28 bits: what to add, of 40-bit addresses
+ *   word 1: 1 << 28 | t << 18 | last << 9 | first: the range's 4 KiB pages
+ *           inside the 2 MiB chunk; or, with bit 28 of word 0 set, the
+ *           range covers the chunk: last whole chunks after it and first
+ *           before it are the range's too
+ * A range not of whole 4 KiB pages or past 40 bits, the second of two ranges
+ * in a page, and what finds its set full are not here: the shader then
+ * searches the table as before. words: O2N_GMEM_ALL_WORDS, after
+ * o2n_gmem_index. */
+#define O2N_GMEM_QPAGE 16384u
+#define O2N_GMEM_QCHUNK 2048u
+#define O2N_GMEM_QMIX 0x9E5u
+#define O2N_GMEM_ALL_WORDS (O2N_GMEM_TABLE_WORDS + (O2N_GMEM_QPAGE + O2N_GMEM_QCHUNK) * 4u)
+typedef struct {
+    uint32_t pages, chunks, full, odd; /* put by page and by chunk; found no room; not of whole pages */
+} O2nGmemQuick;
+void o2n_gmem_quick(uint32_t *words, O2nGmemQuick *stats);
+
 /* The table's pieces kept from build to build, sorted: a change to one pool
  * replaces that pool's pieces only, and the map comes out of one pass over
  * the sorted pieces, instead of a walk over every pool and a sort (4 ms with

@@ -24,6 +24,13 @@
 #include "o2n/log.h"
 #include "o2n/nvn_vmap.h"
 
+
+static bool g_mesh_bench;
+
+void o2n_nvn_set_gpu_mesh_bench(bool on)
+{
+    g_mesh_bench = on;
+}
 #define POOL_SIZE (1u << 20)
 #define CMD_OFF (512u << 10)
 #define CMD_SIZE (64u << 10)
@@ -3324,6 +3331,13 @@ static bool run(uint32_t *pixel)
         uint32_t trc = o2n_gfx_run(o2n_nvn_service, &tc, CSTEST_RPC_MS);
         if (trc || tc.result) {
             O2N_ERR("NVN self-test: compute shader tests: 0x%x, %u failed", trc, tc.result);
+        }
+    }
+    if (g_mesh_bench) {
+        NvnCall bc = {.op = NC_GPU_BENCH, .a = {2}};
+        uint32_t brc = o2n_gfx_run(o2n_nvn_service, &bc, CSTEST_RPC_MS);
+        if (brc || bc.result) {
+            O2N_ERR("NVN self-test: mesh workgroups: 0x%x / 0x%x", brc, bc.result);
         }
     }
     if (g_o2n_gfx.diagnostics || o2n_nvn_passthrough_test()) {

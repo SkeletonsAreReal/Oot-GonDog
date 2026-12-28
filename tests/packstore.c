@@ -535,6 +535,61 @@ static int warm_last(void)
     return 0;
 }
 
+/* memory_pack_card_gather on random stores: every run is on the card only and
+   in a row in the store and the file, holds two wanted chunks or more, and no
+   page is in two runs. */
+static int gather(void)
+{
+    enum { P = 64 };
+    static uint8_t mapped[P];
+    static uint32_t slot[P];
+    O2nPackStore g = {.npages = P, .mapped = mapped, .slot = slot, .top = P};
+    uint64_t runs = 0;
+    for (uint32_t round = 0; round < 20000; round++) {
+        uint32_t want[P], n = 0, i = 0, pages, chunks, at = 1;
+        uint8_t cnt[P], seen[P] = {0};
+        for (uint32_t p = 0; p < P; p++) {
+            mapped[p] = rand() % 5 ? O2N_PSTORE_CARD : O2N_PSTORE_BOTH;
+            at += rand() % 6 ? 1 : 3;
+            slot[p] = at;
+            if (rand() % 3) {
+                want[n] = p;
+                cnt[n++] = (uint8_t)(rand() % 4);
+            }
+        }
+        uint64_t lo, last = 0;
+        while (o2n_pstore_gather(&g, want, cnt, n, &i, 8, &lo, &pages, &chunks)) {
+            CHECK(pages >= 1 && pages <= 8 && lo + pages <= P && chunks >= 2 && lo >= last);
+            last = lo + pages;
+            uint32_t c = 0;
+            for (uint32_t k = 0; k < n; k++) {
+                c += want[k] >= lo && want[k] < lo + pages ? cnt[k] : 0;
+            }
+            CHECK(c == chunks);
+            for (uint64_t p = lo; p < lo + pages; p++) {
+                CHECK(mapped[p] == O2N_PSTORE_CARD && !seen[p]);
+                CHECK(p == lo || slot[p] == slot[p - 1] + 1);
+                seen[p] = 1;
+            }
+            runs++;
+        }
+        CHECK(i == n);
+    }
+    CHECK(runs > 20000);
+    for (uint32_t p = 0; p < P; p++) {
+        mapped[p] = O2N_PSTORE_CARD;
+        slot[p] = p + 1;
+    }
+    const uint32_t want[] = {3, 4, 6, 7, 20};
+    const uint8_t cnt[] = {1, 2, 1, 1, 1};
+    uint32_t i = 0, pages, chunks;
+    uint64_t lo;
+    CHECK(o2n_pstore_gather(&g, want, cnt, 5, &i, 8, &lo, &pages, &chunks) && lo == 3 &&
+          pages == 5 && chunks == 5);
+    CHECK(!o2n_pstore_gather(&g, want, cnt, 5, &i, 8, &lo, &pages, &chunks));
+    return 0;
+}
+
 int main(void)
 {
     g_mem = malloc((size_t)PAGES * O2N_PSTORE_PAGE);
@@ -703,6 +758,9 @@ int main(void)
         drop(&s);
     }
     if (card(false) || card(true) || warm_last()) {
+        return 1;
+    }
+    if (gather()) {
         return 1;
     }
     free(g_mem);

@@ -31,6 +31,26 @@ typedef enum {
    oom: a map found no memory; fast: a scene loads, or next to nothing is free.
    *to: for O2N_CARD_SHORT, the free memory to get to. */
 static inline O2nCardDo o2n_card_when(uint64_t left, uint64_t below, bool oom, bool fast,
+                                      uint64_t *to);
+
+/* The same with memory_pack_keep (bytes; 0: none): the limits of a scene that
+   loads are that much and O2N_CARD_PLAY_MORE above it, and nothing is written
+   ahead from twice as much on, so that what the game comes back for is still in
+   memory. */
+static inline O2nCardDo o2n_card_when_keep(uint64_t left, uint64_t below, bool oom, bool fast,
+                                           uint64_t keep, uint64_t *to)
+{
+    if (!keep || oom || !below || !fast) {
+        return o2n_card_when(left, below, oom, fast, to);
+    }
+    *to = keep + O2N_CARD_PLAY_MORE;
+    if (left < keep) {
+        return O2N_CARD_SHORT;
+    }
+    return left < 2 * keep ? O2N_CARD_AHEAD : O2N_CARD_REST;
+}
+
+static inline O2nCardDo o2n_card_when(uint64_t left, uint64_t below, bool oom, bool fast,
                                       uint64_t *to)
 {
     *to = O2N_CARD_DROP_TO;

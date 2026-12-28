@@ -109,19 +109,36 @@ def sonda_vertice(g):
     return rf.flat_text(t)[0] or t
 
 
+def tope(d, vueltas):
+    """Los bucles que suman en un numero compartido (compare-swap) paran a las `vueltas` y no a 1048576: uno que no
+    terminaba paraba la GPU 365 ms en la Caverna de los Dodongos (prueba130). Solo cambia ese numero en el modulo."""
+    d = bytearray(d); at = []; cas = 0
+    for i in range(0, len(d) - 7, 8):
+        w = struct.unpack_from("<Q", d, i)[0]
+        if i % 32 == 0: continue  # palabra de control
+        cas += w >> 52 == 0xEEF
+        if w >> 52 == 0x010 and w >> 20 & 0xFFFFFFFF == 1 << 20: at.append((i, w))
+    assert at and len(at) == cas, "bucles de suma: %d topes, %d sumas" % (len(at), cas)
+    for i, w in at: struct.pack_into("<Q", d, i, w & ~(0xFFFFFFFF << 20) | vueltas << 20)
+    return bytes(d)
+
+
 def fuente(paso, g):
+    if paso.startswith("tope"): return plano(g)
     if paso == "hojas": return limpio(hojas(g))
     if paso == "vertice": return sonda_vertice(g)
     if paso == "igual": return g
     return una_sonda(g) if paso == "sonda" else limpio(g) if paso == "limpio" else plano(g)
 
 
-def compila(nuestro, boost, etapa, texto, modo, base):
+def compila(nuestro, boost, etapa, texto, modo, base, paso=""):
     """El modulo DKSH, o None. modo: 'rapido' (nuestro uam con --o2n-fast), 'normal' (sin eso) o uno de MODOS (uam de Ounce2NX-Boost)."""
-    open(base + ".glsl", "w").write(texto)
+    with open(base + ".glsl", "w", newline="\n") as f: f.write(texto)
     uam, op_, env = (nuestro, ["--o2n-fast"] if modo == "rapido" else [], {}) if modo in ("rapido", "normal") else (boost, [], MODOS[modo])
     r = subprocess.run([uam, "-s", ETAPA[etapa], *op_, "-o", base + ".dksh", base + ".glsl"], capture_output=True, env=dict(os.environ, **env), timeout=600)
-    d = open(base + ".dksh", "rb").read() if r.returncode == 0 else None
+    d = None
+    if r.returncode == 0 and os.path.exists(base + ".dksh"):
+        with open(base + ".dksh", "rb") as f: d = f.read()
     for x in (".glsl", ".dksh"):
         if os.path.exists(base + x): os.unlink(base + x)
-    return d
+    return tope(d, int(paso[4:])) if d and paso.startswith("tope") else d

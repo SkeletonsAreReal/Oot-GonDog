@@ -94,6 +94,25 @@ extern uint64_t g_o2n_unpin_count; /* commit_asm.s: pinned threads let go at the
 #define RECLAIM_HURRY_PRIORITY 27
 #define RECLAIM_HURRY_CORE 1
 #define RECLAIM_HURRY_CORES 0x6
+/* memory_pack_core3 (o2n/config.h): the same work with the console's core 3 as
+   its ideal core, where only the system's services run and which stands idle
+   for more than half of a frame; the kernel moves the thread to another core
+   that goes idle. The game keeps the time that reading and compressing took
+   from its workers. */
+#define RECLAIM_CORE3 3
+#define RECLAIM_CORE3_SCAN_CORES 0xF
+#define RECLAIM_CORE3_HURRY_CORES 0xE
+static bool g_core3;
+static uint64_t g_pack_keep_skips;
+static uint64_t g_keep; /* memory_pack_keep, bytes; 0: none */
+
+bool o2n_reclaim_set_core3(bool on)
+{
+    u64 cores = 0;
+    g_core3 = on && R_SUCCEEDED(svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) &&
+              ((cores >> RECLAIM_CORE3) & 1);
+    return g_core3;
+}
 #define RECLAIM_MAX_RUNS 16384
 /* A prescan reads at most this many chunks (1 GiB at 64 KiB); the next one
    goes on from there. */
@@ -1369,8 +1388,13 @@ static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *
     bool have_prio = R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE));
     bool have_mask = R_SUCCEEDED(svcGetThreadCoreMask(&ideal, &mask, CUR_THREAD_HANDLE));
     const u32 read_prio = low_prio ? RECLAIM_SCAN_PRIORITY : RECLAIM_HURRY_PRIORITY;
-    const s32 read_core = low_prio ? -3 : RECLAIM_HURRY_CORE; /* -3: the ideal core stays */
-    const u32 read_cores = low_prio ? RECLAIM_SCAN_CORES : RECLAIM_HURRY_CORES;
+    const s32 read_core = g_core3    ? RECLAIM_CORE3
+                          : low_prio ? -3 /* the ideal core stays */
+                                     : RECLAIM_HURRY_CORE;
+    const u32 read_cores = g_core3 ? (low_prio ? RECLAIM_CORE3_SCAN_CORES
+                                               : RECLAIM_CORE3_HURRY_CORES)
+                           : low_prio ? RECLAIM_SCAN_CORES
+                                      : RECLAIM_HURRY_CORES;
     u64 t0 = armGetSystemTick();
     while (got < want && scanned < total && !g_pack_full &&
            resource_left() > RECLAIM_RESOURCE_SPARE &&
@@ -1420,7 +1444,7 @@ static bool pack_hurry(uint64_t left)
 /* A background pass's work while the game runs: at a low priority on any
    application core, then the thread's priority and cores as they were. */
 typedef struct {
-    s32 prio;
+    s32 prio, ideal;
     u64 mask;
     bool low, wide;
 } LowPrio;
@@ -1432,15 +1456,17 @@ volatile uint32_t g_o2n_reclaim_low;
 
 static void low_enter(LowPrio *l)
 {
-    s32 ideal = 0;
+    l->ideal = 0;
     l->prio = -1;
     l->mask = 0;
     bool have_prio = R_SUCCEEDED(svcGetThreadPriority(&l->prio, CUR_THREAD_HANDLE));
-    bool have_mask = R_SUCCEEDED(svcGetThreadCoreMask(&ideal, &l->mask, CUR_THREAD_HANDLE));
+    bool have_mask = R_SUCCEEDED(svcGetThreadCoreMask(&l->ideal, &l->mask, CUR_THREAD_HANDLE));
     /* Cores first (-3: keep the ideal core): lowered on core 0 alone, it
        can get no CPU for many seconds while the game loads. */
-    l->wide = have_mask && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3,
-                                                            RECLAIM_SCAN_CORES));
+    l->wide = have_mask &&
+              R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, g_core3 ? RECLAIM_CORE3 : -3,
+                                               g_core3 ? RECLAIM_CORE3_SCAN_CORES
+                                                       : RECLAIM_SCAN_CORES));
     uint32_t off = 0;
     l->low = have_prio && __atomic_compare_exchange_n(&g_o2n_reclaim_low, &off, 1, false,
                                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -1464,7 +1490,29 @@ static void low_leave(const LowPrio *l)
                                     __ATOMIC_ACQUIRE);
     }
     if (l->wide) {
-        svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, l->mask);
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, g_core3 ? l->ideal : -3, (u32)l->mask);
+    }
+}
+
+/* An urgent pass's reading. With memory_pack_core3, and no thread waiting for
+   memory, as packing in a hurry does; else at the supervisor's own priority and
+   core, over the game's main thread. */
+static void prescan_urgent(uint64_t want, bool failed)
+{
+    s32 prio = -1, ideal = 0;
+    u64 mask = 0;
+    const bool move = g_core3 && !failed &&
+                      R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)) &&
+                      R_SUCCEEDED(svcGetThreadCoreMask(&ideal, &mask, CUR_THREAD_HANDLE)) &&
+                      R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, RECLAIM_CORE3,
+                                                       RECLAIM_CORE3_HURRY_CORES));
+    if (move) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_HURRY_PRIORITY);
+    }
+    prescan(want);
+    if (move) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)prio);
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, ideal, (u32)mask);
     }
 }
 
@@ -1481,7 +1529,8 @@ static void prescan_low(uint64_t want)
                  "(%s, %s) and pause the game %lu us at a time, %lu ms apart with %lu MiB "
                  "or more free, else %lu ms at a time, %lu ms apart; only a pass for a thread "
                  "waiting for memory runs as before",
-                 RECLAIM_SCAN_PRIORITY, (unsigned long)RECLAIM_SCAN_CORES,
+                 RECLAIM_SCAN_PRIORITY,
+                 (unsigned long)(g_core3 ? RECLAIM_CORE3_SCAN_CORES : RECLAIM_SCAN_CORES),
                  low ? "priority set" : "priority unchanged",
                  wide ? "cores set" : "cores unchanged",
                  (unsigned long)(RECLAIM_LIGHT_PAUSE_NS / 1000ull),
@@ -1777,7 +1826,7 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, bo
     if (background) {
         prescan_low(want + want / 4);
     } else {
-        prescan(want + want / 4);
+        prescan_urgent(want + want / 4, failed);
     }
     const u64 p_scan = armGetSystemTick();
     light = light && background;
@@ -1825,8 +1874,11 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, bo
             pack_ask(want - got); /* the supervisor packs it */
         } else if (!failed && quiet_now(&g_pack_quiet_until)) {
             g_pack_skips++;
+        } else if (!failed && !o2n_pack_keep_ask(want - got, free_bytes(), g_keep)) {
+            g_pack_keep_skips++; /* zero pages were enough */
         } else {
-            uint64_t asked = want - got;
+            uint64_t asked = failed ? want - got
+                                    : o2n_pack_keep_ask(want - got, free_bytes(), g_keep);
             uint64_t packed = pack_stage(asked, gap_ns, !failed && !pack_hurry(free_bytes()),
                                          &stopped);
             got += packed;
@@ -1971,8 +2023,15 @@ static void pack_early(uint64_t left)
 #define PACK_STEADY_REST_NS (500ull * 1000000ull)
 static uint64_t g_steady_stages, g_steady_bytes, g_steady_ns;
 
+static O2nPackPolicy g_policy;
+static uint64_t g_steady_rests;
+
 static void pack_steady(uint64_t left)
 {
+    if (o2n_pack_keep_rest(&g_policy, left, g_keep)) {
+        g_steady_rests++;
+        return;
+    }
     if (left >= g_steady_below || !g_pack_paid || !g_ready || !g_o2n_commit.enabled ||
         !o2n_pack_on() || quiet_now(&g_pack_quiet_until)) {
         return;
@@ -2085,7 +2144,6 @@ static void burst_tick(u64 now, uint64_t left, uint32_t frame)
    taken in every mode, so runs with on, urgent or off show the same line;
    only auto acts on them. */
 #define POLICY_WINDOW_NS (10000ull * 1000000ull)
-static O2nPackPolicy g_policy;
 static u64 g_oom_at; /* the last failed map, 0 none yet */
 static uint32_t g_steady_cold = O2N_PACK_COLD_SECONDS;
 static struct {
@@ -2248,7 +2306,9 @@ static void policy_tick(u64 now, bool oom)
     const bool was = g_policy.thrash;
     o2n_pack_policy_window(&g_policy, &smp);
     g_pol_windows++;
-    const uint32_t cold = o2n_pack_calm_cold(g_burst_pack, &g_policy, O2N_PACK_COLD_SECONDS);
+    /* With memory_pack_keep a thrash asks for the longer age in any burst mode. */
+    const uint32_t cold = o2n_pack_calm_cold(g_keep ? O2N_PACK_BURST_AUTO : g_burst_pack, &g_policy,
+                                             O2N_PACK_COLD_SECONDS);
     if (cold != g_steady_cold) {
         g_steady_cold = cold;
         o2n_pack_set_steady_cold(cold);
@@ -2299,6 +2359,13 @@ static uint64_t g_card_drops;
 static uint64_t g_card_below; /* memory_pack_card_below, bytes; 0: none */
 static uint64_t g_card_rests, g_card_shorts; /* ticks, with that limit */
 
+
+void o2n_reclaim_set_keep(uint32_t mib)
+{
+    g_keep = (uint64_t)mib << 20;
+    o2n_pack_set_hot_longer(mib != 0);
+}
+
 void o2n_reclaim_set_card_below(uint32_t mib)
 {
     g_card_below = (uint64_t)mib << 20;
@@ -2312,7 +2379,7 @@ static uint64_t card_tick(bool oom, uint64_t left)
     const u64 t0 = armGetSystemTick();
     const bool fast = o2n_pack_card_fast(g_burst_pack, g_burst, left < PACK_HURRY, oom_recent(t0));
     uint64_t to;
-    const O2nCardDo what = o2n_card_when(left, g_card_below, oom, fast, &to);
+    const O2nCardDo what = o2n_card_when_keep(left, g_card_below, oom, fast, g_keep, &to);
     o2n_pack_card_hurry(oom || fast);
     o2n_pack_card_rest(what == O2N_CARD_REST);
     /* A thread that waits for memory waits for these writes: no room for reads
@@ -2402,7 +2469,8 @@ static uint64_t g_burst_gentle, g_burst_gentle_bytes, g_burst_low_held;
 static uint64_t pack_burst(bool oom, uint64_t left)
 {
     const bool low = left < PACK_HURRY;
-    if (!g_burst_pack || left >= PACK_BURST_BELOW || !(oom || g_burst || low) || !g_ready ||
+    const uint64_t below = g_keep && !oom ? o2n_pack_keep_below(g_keep, g_burst) : PACK_BURST_BELOW;
+    if (!g_burst_pack || left >= below || !(oom || g_burst || low) || !g_ready ||
         !g_o2n_commit.enabled || !o2n_pack_on()) {
         return 0;
     }
@@ -2450,7 +2518,9 @@ static uint64_t pack_burst(bool oom, uint64_t left)
         g_pack_bursting = true;
     }
     uint64_t got = 0;
-    const uint64_t to = gentle ? O2N_PACK_BAND_TO : PACK_BURST_TO;
+    const uint64_t to = gentle            ? O2N_PACK_BAND_TO
+                        : g_keep && !oom ? o2n_pack_keep_to(g_keep, g_burst)
+                                         : PACK_BURST_TO;
     const uint64_t want = left < to ? to - left : 0;
     const bool low_prio = gentle && !o2n_pack_band_hurry(left);
     bool stopped = false;
@@ -2470,7 +2540,7 @@ static uint64_t pack_burst(bool oom, uint64_t left)
             /* Pressed: a map failed, a thread waits for memory, or the free
                memory falls fast (a scene loads). */
             o2n_pack_guard_stage(&g_guard, guarded, n,
-                                 oom || g_burst ||
+                                 oom || (g_burst && (!g_keep || left < g_keep)) ||
                                      __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE),
                                  free_bytes(), armTicksToNs(armGetSystemTick()));
         }
@@ -2977,6 +3047,13 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)(g_steady_bytes >> 20), (unsigned long)(g_steady_ns / 1000000ull),
                  g_bursts, (unsigned long)(BURST_DROP >> 20));
     }
+    if (g_keep) {
+        O2N_INFO("memory packing: %lu passes packed nothing with %lu MiB or more free, and the "
+                 "steady packing rested %lu ticks there in a thrash (memory_pack_keep)",
+                 (unsigned long)g_pack_keep_skips,
+                 (unsigned long)((g_keep + O2N_PACK_KEEP_MORE) >> 20),
+                 (unsigned long)g_steady_rests);
+    }
     if (g_card_below && (g_card_rests || g_card_shorts)) {
         O2N_INFO("memory pack card: left alone in %lu ticks (memory_pack_card_below, %lu MiB "
                  "or more free), memory short in %lu",
@@ -2986,7 +3063,8 @@ void o2n_reclaim_log_status(bool final)
     if (g_burst_stages) {
         O2N_INFO("memory packing: %lu burst stages (memory_pack_burst, below %lu MiB free) packed "
                  "%lu MiB in %lu ms, %lu MiB of it chunks read before",
-                 (unsigned long)g_burst_stages, (unsigned long)(PACK_BURST_BELOW >> 20),
+                 (unsigned long)g_burst_stages,
+                 (unsigned long)((g_keep ? g_keep : PACK_BURST_BELOW) >> 20),
                  (unsigned long)(g_burst_bytes >> 20), (unsigned long)(g_burst_ns / 1000000ull),
                  (unsigned long)(g_burst_seen_bytes >> 20));
         O2nPackGapTotals gt;

@@ -429,12 +429,78 @@ static bool parse_live(O2nGameInfo *gi, const char *v)
         return false;
     }
     v = end;
+    /* "auto": o2n/livemenu.h O2N_LIVE_AUTO, only for the 3D's share. A program
+       from before it does not know the word and refuses the file. */
+    const char *word = v + strspn(v, " \t");
+    if (strcmp(word, "auto") == 0 && off == 0x804u) {
+        gi->live[gi->live_n++] = (O2nLive){opt, (uint16_t)off, 1u};
+        return true;
+    }
+    if (strcmp(word, "half") == 0 && off == 0x804u) { /* O2N_LIVE_HALF */
+        gi->live[gi->live_n++] = (O2nLive){opt, (uint16_t)off, 2u};
+        return true;
+    }
+    if (strcmp(word, "full") == 0 && off == 0x804u) { /* O2N_LIVE_HALF_FULL */
+        gi->live[gi->live_n++] = (O2nLive){opt, (uint16_t)off, 3u};
+        return true;
+    }
+    if (strcmp(word, "rise") == 0 && off == 0x804u) { /* O2N_LIVE_RISE */
+        gi->live[gi->live_n++] = (O2nLive){opt, (uint16_t)off, 4u};
+        return true;
+    }
+    if (strcmp(word, "rise640") == 0 && off == 0x804u) { /* O2N_LIVE_RISE_640 */
+        gi->live[gi->live_n++] = (O2nLive){opt, (uint16_t)off, 5u};
+        return true;
+    }
     unsigned long value = strtoul(v, &end, 16);
     if (end == v || *end || value > 0xfffffffful) {
         return false;
     }
     gi->live[gi->live_n++] = (O2nLive){opt, (uint16_t)off, (uint32_t)value};
     return true;
+}
+
+/* "mod = @<option> <pack>" after the key: a file name's plain characters. */
+static bool parse_mod(O2nGameInfo *gi, const char *v)
+{
+    uint8_t opt = 0;
+    if (gi->mod_n >= O2N_MOD_MAX || !parse_option_prefix(gi, &v, &opt) || !opt ||
+        !o2n_option_group_len(gi->option[opt - 1u].name)) {
+        return false;
+    }
+    const size_t n = strlen(v);
+    if (!n || n >= O2N_MOD_NAME_MAX ||
+        strspn(v, "abcdefghijklmnopqrstuvwxyz0123456789-_") != n) {
+        return false;
+    }
+    gi->mod[gi->mod_n].opt = opt;
+    memcpy(gi->mod[gi->mod_n++].pack, v, n + 1);
+    return true;
+}
+
+/* "menu = <title> <group> ..." after the key. */
+static bool parse_menu_part(O2nGameInfo *gi, const char *v)
+{
+    size_t n = word_len(v);
+    if (gi->menu_part_n >= O2N_MENU_PART_MAX || !n || n >= sizeof(gi->menu_part[0].title)) {
+        return false;
+    }
+    O2nMenuPart *m = &gi->menu_part[gi->menu_part_n];
+    memset(m, 0, sizeof(*m));
+    memcpy(m->title, v, n);
+    for (v += n; *v; v += n) {
+        v += strspn(v, " \t");
+        n = word_len(v);
+        if (!n) {
+            break;
+        }
+        if (m->n >= O2N_MENU_ROWS || n >= sizeof(m->group[0])) {
+            return false;
+        }
+        memcpy(m->group[m->n++], v, n);
+    }
+    gi->menu_part_n += m->n != 0;
+    return m->n != 0;
 }
 
 /* "quality = <name> <option> ..." after the key: a choice of each row. */
@@ -1543,6 +1609,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->texture_astc_min = 256;
     gi->block_thread = false;
     gi->mesh_learn_room = false;
+    gi->gpu_guard = false;
+    gi->cpu_mhz = 0;
+    gi->gpu_mhz = 0;
+    gi->gpu_mhz_docked = 0;
+    gi->gpu_tune = false;
+    gi->gpu_queue_prio = 0;
+    gi->gpu_mesh_bench = false;
     gi->memory_pack_card_piece_kib = O2N_CARDQ_PIECE_KIB;
     gi->memory_pack_card_layout = 1; /* O2N_PACK_LAYOUT_LOG (o2n/pack.h) */
     gi->memory_pack_card_read = 0;   /* O2N_PACK_READ_BLOB */
@@ -1730,6 +1803,48 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "cpu_mhz") == 0) {
+            if (parse_u64(val, &u) && (u == 0 || (u >= 1020 && u <= 1785))) {
+                gi->cpu_mhz = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mhz") == 0) {
+            if (parse_u64(val, &u) && (u == 0 || u == 460 || u == 614)) {
+                gi->gpu_mhz = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mhz_docked") == 0) {
+            if (parse_u64(val, &u) && (u == 0 || u == 768 || u == 921)) {
+                gi->gpu_mhz_docked = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_guard") == 0) {
+            if (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) {
+                gi->gpu_guard = val[1] == 'n';
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_tune") == 0) {
+            if (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) {
+                gi->gpu_tune = val[1] == 'n';
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_queue_prio") == 0) {
+            if (strcmp(val, "off") == 0 || strcmp(val, "high") == 0 || strcmp(val, "tune") == 0) {
+                gi->gpu_queue_prio = val[0] == 'o' ? 0 : val[0] == 'h' ? 1 : 2;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_bench") == 0) {
+            if (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) {
+                gi->gpu_mesh_bench = val[1] == 'n';
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_mesh_learn_room") == 0) {
             if (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) {
                 gi->mesh_learn_room = val[1] == 'n';
@@ -1765,6 +1880,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             int i2 = lookup(val, k_ca, 3);
             if (i2 >= 0) {
                 gi->shader_code_ahead = (uint8_t)i2; /* O2N_CODE_AHEAD_* */
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "shader_code_keep_mib") == 0) {
+            if (parse_u64(val, &u) && (u == 0 || (u >= 32 && u <= 256))) {
+                gi->shader_code_keep_mib = (uint32_t)u;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
@@ -2367,6 +2488,20 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
             }
+        } else if (strcmp(key, "memory_pack_card_near") == 0) {
+            const int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->memory_pack_card_near = on == 1;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_card_gather") == 0) {
+            const int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->memory_pack_card_gather = on == 1;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
         } else if (strcmp(key, "memory_pack_card_readahead") == 0) {
             if (parse_u64(val, &u) && u <= 15) {
                 gi->memory_pack_card_readahead = (uint32_t)u;
@@ -2383,6 +2518,18 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "memory_pack_card_below") == 0) {
             if (parse_u64(val, &u) && u <= 1024 && (!u || u >= 96)) {
                 gi->memory_pack_card_below_mib = (uint32_t)u;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_core3") == 0) {
+            if (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) {
+                gi->memory_pack_core3 = val[1] == 'n';
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_keep") == 0) {
+            if (parse_u64(val, &u) && u <= 256 && (!u || u >= 96)) {
+                gi->memory_pack_keep_mib = (uint32_t)u;
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
             }
@@ -2410,6 +2557,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             int on = lookup(val, k_onoff, 2);
             if (on >= 0) {
                 gi->memory_pack_pools = on == 1;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_parts") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->memory_pack_parts = on == 1;
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
             }
@@ -2635,6 +2789,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             }
         } else if (strcmp(key, "live") == 0) {
             if (!parse_live(gi, val) && !gi->menu_bad_line) {
+                gi->menu_bad_line = lineno;
+            }
+        } else if (strcmp(key, "mod") == 0) {
+            if (!parse_mod(gi, val) && !gi->menu_bad_line) {
+                gi->menu_bad_line = lineno;
+            }
+        } else if (strcmp(key, "menu") == 0) {
+            if (!parse_menu_part(gi, val) && !gi->menu_bad_line) {
                 gi->menu_bad_line = lineno;
             }
         } else if (strcmp(key, "quality") == 0) {
