@@ -1,9 +1,9 @@
-<p align="center"><img src="docs/gondog/banner.png" alt="Oot GonDog: Ocarina of Time de Switch 2, en una Switch 1"></p>
+<p align="center"><img src="docs/gondog/banner.webp" alt="Oot GonDog: Ocarina of Time de Switch 2, en una Switch 1"></p>
 
 <p align="center">
-<a href="../../releases/latest"><img alt="Última versión" src="https://img.shields.io/github/v/release/sthifen/Oot-GonDog?label=versi%C3%B3n&color=047857&style=for-the-badge"></a>
-<a href="../../releases"><img alt="Descargas" src="https://img.shields.io/github/downloads/sthifen/Oot-GonDog/total?label=descargas&color=0f766e&style=for-the-badge"></a>
-<a href="../../issues"><img alt="Reportes" src="https://img.shields.io/github/issues/sthifen/Oot-GonDog?label=reportes&color=b45309&style=for-the-badge"></a>
+<a href="../../releases/latest"><img alt="Última versión" src="https://img.shields.io/github/v/release/sthifen/Oot-GonDog?label=versi%C3%B3n&color=7d1f14&labelColor=2c1d11&style=for-the-badge"></a>
+<a href="../../releases"><img alt="Descargas" src="https://img.shields.io/github/downloads/sthifen/Oot-GonDog/total?label=descargas&color=86541a&labelColor=2c1d11&style=for-the-badge"></a>
+<a href="../../issues"><img alt="Reportes" src="https://img.shields.io/github/issues/sthifen/Oot-GonDog?label=reportes&color=3a2110&labelColor=2c1d11&style=for-the-badge"></a>
 </p>
 
 <p align="center"><b><a href="https://sthifen.github.io/Oot-GonDog/">Tutorial con animaciones y descargas</a></b></p>
@@ -14,6 +14,8 @@ Un juego hecho para una consola con unas 4 veces más gráficos y el triple de R
 
 > [!IMPORTANT]
 > Es un experimento, no una copia fiel. Se recortan vegetación, sombras y niebla, y hay bajones al cargar zonas. Necesitas **tu propia copia del juego** y tus propios shaders: aquí no hay ninguno.
+
+<p align="center"><img src="docs/gondog/adorno.svg" width="320" alt=""></p>
 
 ## Cómo va
 
@@ -30,9 +32,11 @@ Medido con las texturas comprimidas y con **shaders de prueba más nuevos que lo
 > [!WARNING]
 > **La 130 sube los relojes sola mientras juegas:** CPU a 1785 MHz, y GPU a 614 en la mano o 921 en el dock. Gasta más batería y calienta más. Para quitarlo, borra las líneas `cpu_mhz`, `gpu_mhz` y `gpu_mhz_docked` de `game.ini`.
 
+<p align="center"><img src="docs/gondog/adorno.svg" width="320" alt=""></p>
+
 ## Calidad gráfica: pulsa + y − a la vez
 
-<p align="center"><img src="docs/gondog/menu-mas-menos.png" width="760" alt="Dibujo de una Switch con los botones − y + marcados y el menú de gráficos abierto"></p>
+<p align="center"><img src="docs/gondog/menu-mas-menos.webp" width="760" alt="Dibujo de una Switch con los botones − y + marcados y el menú de gráficos abierto: un pergamino con las secciones Imagen y Paisaje"></p>
 
 1. **Entra a tu partida.** El menú solo existe dentro del juego.
 2. **Pulsa + y − al mismo tiempo.** El − está a la izquierda y el + a la derecha.
@@ -50,7 +54,9 @@ Medido con las texturas comprimidas y con **shaders de prueba más nuevos que lo
 - **El dock y la mano guardan cada uno su calidad.** La primera vez, ponla en el dock, abre el menú y elige **Dock**.
 - **El juego no se pausa** con el menú abierto. Link se queda quieto, pero los enemigos no.
 - Sube de una en una y mira los FPS arriba del menú. Extremo dio 16 a 19 FPS en el dock.
-- **¿Se cierra o ya no abre después de subir la calidad?** Borra `menu.txt` de `switch/ounce2nx/games/oot-test/` y vuelve a Rendimiento.
+- **¿Se cierra o ya no abre después de subir la calidad?** Borra `menu.txt` y `menu-dock.txt` de `switch/ounce2nx/games/oot-test/` y vuelve a Rendimiento.
+
+<p align="center"><img src="docs/gondog/adorno.svg" width="320" alt=""></p>
 
 ## Shaders rápidos: un comando
 
@@ -63,6 +69,8 @@ Medido con las texturas comprimidas y con **shaders de prueba más nuevos que lo
 Busca el juego en la tarjeta, baja las herramientas (unos 40 MB) y hace los shaders: de 10 a 15 minutos en un PC de 12 hilos. Al final pregunta si los copia, y guarda los que tenías. [Detalles y problemas](gondog/sthifen/shaders-rapidos/LEEME.md).
 
 **Si ya los hiciste para la 100, hazlos otra vez:** el arreglo de la Caverna de los Dodongos va en los shaders.
+
+<p align="center"><img src="docs/gondog/adorno.svg" width="320" alt=""></p>
 
 ## GonDog, la app
 
@@ -77,6 +85,8 @@ Actualizar ya no es copiar archivos a mano.
 - **Reportar:** junta los registros y los bajas al celular con un QR.
 - **Avisos:** te dice cuando sale algo nuevo, también de la app.
 
+<p align="center"><img src="docs/gondog/adorno.svg" width="320" alt=""></p>
+
 ## Instalar
 
 Paso a paso, con animaciones: **[sthifen.github.io/Oot-GonDog](https://sthifen.github.io/Oot-GonDog/)**
@@ -89,9 +99,11 @@ Paso a paso, con animaciones: **[sthifen.github.io/Oot-GonDog](https://sthifen.g
 
 Antes de comprimir texturas, guarda una copia de `romfs.o2n-image`: no se puede deshacer desde la app.
 
+<p align="center"><img src="docs/gondog/adorno.svg" width="320" alt=""></p>
+
 ## Las técnicas
 
-<p align="center"><img src="docs/gondog/medidas.png" alt="Reducción medida de seis técnicas"></p>
+<p align="center"><img src="docs/gondog/medidas.webp" alt="Reducción medida de seis técnicas"></p>
 
 | | Técnica | Qué hace | Qué medimos | De quién |
 |---|---|---|---|---|
@@ -111,11 +123,15 @@ Antes de comprimir texturas, guarda una copia de `romfs.o2n-image`: no se puede 
 
 Las medidas salen de pruebas distintas, así que no se suman. Lo que se probó, lo que sirvió y lo que no está en la [historia completa](gondog/sthifen/historial/HISTORIA.md).
 
+<p align="center"><img src="docs/gondog/adorno.svg" width="320" alt=""></p>
+
 ## Ayuda a mejorarlo
 
 - **¿Se cerró o se ve mal?** Entra a **Reportar** en GonDog antes de volver a jugar y [abre un reporte](../../issues/new).
 - **¿Programas?** Empieza por [gondog/LEEME.md](gondog/LEEME.md). El motor gráfico está en `src/runtime/nvn_dk.c`.
 - **¿Te gustó?** Deja una ⭐ para que más gente lo encuentre.
+
+<p align="center"><img src="docs/gondog/adorno.svg" width="320" alt=""></p>
 
 ## Créditos y licencias
 
