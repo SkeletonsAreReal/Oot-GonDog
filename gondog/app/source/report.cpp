@@ -279,13 +279,12 @@ std::string url_part(const std::string& s) {
 }
 const char* const kHead = R"HTML(<!doctype html><html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Reporte de GonDog</title><style>
-:root{color-scheme:light dark}
-body{font:17px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0 auto;max-width:560px;padding:28px 20px;background:#eef7f3;color:#1d1d1f}
-h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:26px 0 6px}p{margin:0 0 12px;color:#555}
-a{display:block;text-align:center;text-decoration:none;font-weight:600;border-radius:16px;padding:16px;background:#047857;color:#fff}
-a.b{background:none;color:#047857;border:2px solid #047857}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;background:#fff;border-radius:14px;padding:14px}
-@media(prefers-color-scheme:dark){body{background:#101715;color:#f5f5f7}p{color:#aaa}pre{background:#1c2522}a.b{color:#6ee7b7;border-color:#6ee7b7}}
+:root{color-scheme:light}
+body{font:17px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0 auto;max-width:560px;padding:28px 20px;background:#2c1d11;color:#f3e2bb}
+h1{font:700 30px "Palatino Linotype",Palatino,Georgia,serif;margin:0 0 4px;color:#f7cd60}h2{font-size:18px;margin:26px 0 6px}p{margin:0 0 12px;color:#d3b987}
+a{display:block;text-align:center;text-decoration:none;font-weight:600;border-radius:9px;padding:16px;border:2px solid #86541a;background:linear-gradient(#fbdc86,#f3c550);color:#3a2110}
+a.b{background:none;color:#f7cd60}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;background:#dfc48f;color:#3a2110;border-radius:8px;padding:14px}
 </style></head><body>)HTML";
 
 bool send_all(int s, const void* d, size_t n) {

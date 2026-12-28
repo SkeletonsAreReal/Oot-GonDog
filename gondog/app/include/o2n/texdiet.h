@@ -66,3 +66,7 @@ int32_t o2n_diet_probe_table(uint8_t *m, size_t len);
 /* One unpacked BNTX, in place: its new length, 0 when nothing goes, or -1
    when it is not as expected (d is then unchanged). */
 int64_t o2n_diet_bntx(uint8_t *d, size_t len, uint32_t size);
+
+/* The same with the longest side at most cap, whatever the shape (mods.cpp).
+   Only for files of plain 2D textures with every level. */
+int64_t o2n_diet_bntx_cap(uint8_t *d, size_t len, uint32_t cap);

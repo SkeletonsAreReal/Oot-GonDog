@@ -1,3 +1,4 @@
+#include <unistd.h>
 #include "platform.hpp"
 
 #include <cmath>
@@ -328,4 +329,26 @@ bool take_screenshot_request(std::string& path) {
     return true;
 }
 #endif
+} // namespace plat
+
+namespace plat {
+std::vector<uint8_t> asset(const std::string& name) {
+#ifdef __SWITCH__
+    std::string p = "romfs:/tema/" + name;
+#else
+    char e[4096];
+    ssize_t n = readlink("/proc/self/exe", e, sizeof(e));
+    std::string p(e, n > 0 ? n : 0);
+    p = p.substr(0, p.rfind('/') + 1) + "../romfs/tema/" + name;
+#endif
+    std::vector<uint8_t> b;
+    if (FILE* f = fopen(p.c_str(), "rb")) {
+        fseek(f, 0, SEEK_END);
+        b.resize(std::max(0l, ftell(f)));
+        rewind(f);
+        b.resize(fread(b.data(), 1, b.size(), f));
+        fclose(f);
+    }
+    return b;
+}
 } // namespace plat

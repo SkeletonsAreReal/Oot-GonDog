@@ -76,12 +76,13 @@ Busca el juego en la tarjeta, baja las herramientas (unos 40 MB) y hace los shad
 
 Actualizar ya no es copiar archivos a mano.
 
-| Cambia de versión | Reporta un problema |
-|---|---|
-| <img src="docs/gondog/app-versiones.png" alt="Pantalla de versiones de GonDog"> | <img src="docs/gondog/app-reportar.png" alt="Pantalla para reportar un problema"> |
+| Cambia de versión | Malon, texturas y suelo | Reporta un problema |
+|---|---|---|
+| <img src="docs/gondog/app-versiones.png" alt="Pantalla de versiones de GonDog"> | <img src="docs/gondog/app-adicionales.png" alt="Pantalla de adicionales de GonDog, todo listo"> | <img src="docs/gondog/app-reportar.png" alt="Pantalla para reportar un problema"> |
 
 - **Versiones:** instala la que quieras, con respaldo de la anterior.
-- **Texturas:** las recorta en la propia consola, aligera la luz de los exteriores y reconoce si ya lo hiciste.
+- **Adicionales:** con un botón agrega a Malon, las texturas altas de Link y el suelo nítido, y aligera el juego. Todo sale de tu copia, en la propia consola.
+- **¿Ya habías comprimido?** Pulsa **Agregar lo que falta** y suelta tu `romfs.o2n-image` original en la página que abre la Switch.
 - **Reportar:** junta los registros y los bajas al celular con un QR.
 - **Avisos:** te dice cuando sale algo nuevo, también de la app.
 

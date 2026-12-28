@@ -131,9 +131,10 @@ struct TextEntry {
     Tex tex;
     int w, h;
     unsigned used;
+    int dy = 0; // para que el renglón quede a la altura de siempre
 };
 std::unordered_map<TextKey, TextEntry, TextKeyHash> g_text;
-std::map<std::pair<int, bool>, TTF_Font*> g_fonts;
+std::map<std::pair<int, int>, TTF_Font*> g_fonts;
 unsigned g_frame = 0;
 
 GLuint compile(GLenum type, const char* src) {
@@ -179,16 +180,32 @@ Target make_target(int w, int h) {
     return t;
 }
 
-TTF_Font* font(int size, bool bold) {
-    auto k = std::make_pair(size, bold);
+// Letras del tema: Almendra para los títulos y Alegreya Sans para el resto. Lo que no traen sale con la del sistema.
+enum Face { Body, Strong, Title, System, SystemBold };
+TTF_Font* font(int size, int face) {
+    auto k = std::make_pair(size, face);
     auto it = g_fonts.find(k);
     if (it != g_fonts.end()) return it->second;
-    size_t n;
-    const void* data = plat::font_data(n);
-    TTF_Font* f = TTF_OpenFontRW(SDL_RWFromConstMem(data, (int)n), 1, size);
-    if (f && bold) TTF_SetFontStyle(f, TTF_STYLE_BOLD);
+    static const std::vector<uint8_t> own[] = {plat::asset("AlegreyaSans-Regular.ttf"), plat::asset("AlegreyaSans-Bold.ttf"), plat::asset("Almendra-Bold.ttf")};
+    size_t n = 0;
+    const void* data = face < System ? own[face].data() : plat::font_data(n);
+    if (face < System) n = own[face].size();
+    TTF_Font* f = n ? TTF_OpenFontRW(SDL_RWFromConstMem(data, (int)n), 1, face < System ? (int)lroundf(size * 1.13f) : size) : nullptr;
+    if (f && face == SystemBold) TTF_SetFontStyle(f, TTF_STYLE_BOLD);
     if (f) TTF_SetFontHinting(f, size >= 28 ? TTF_HINTING_NONE : TTF_HINTING_LIGHT);
     return g_fonts[k] = f;
+}
+bool covers(TTF_Font* f, const std::string& s) {
+    if (!f) return false;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = s[i];
+        int n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+        uint32_t u = n == 1 ? c : c & (0x7F >> n);
+        for (int k = 1; k < n && i + k < s.size(); k++) u = u << 6 | (s[i + k] & 0x3F);
+        if (!TTF_GlyphIsProvided32(f, u)) return false;
+        i += n;
+    }
+    return true;
 }
 
 const Xf& xf() { return g_xf.back(); }
@@ -371,9 +388,11 @@ void backdrop_begin() {
 
 void backdrop_end(float strength) {
     glDisable(GL_BLEND);
+    if (strength > 0) {
     blur_pass(g_down, g_down_half, g_scene, g_lv[0], 1.0f * strength);
     for (int i = 1; i < 5; i++) blur_pass(g_down, g_down_half, g_lv[i - 1], g_lv[i], 1.0f * strength);
     for (int i = 4; i >= 1; i--) blur_pass(g_up, g_up_half, g_lv[i], g_lv[i - 1], 1.0f * strength);
+    }
     glEnable(GL_BLEND);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, W, H);
@@ -472,8 +491,10 @@ static TextEntry& text_entry(const std::string& s, int size, bool bold) {
         return it->second;
     }
     TextEntry e{{}, 0, 0, g_frame};
-    TTF_Font* f = font(size, bold);
+    TTF_Font* f = font(size, !bold ? Body : size >= 24 && s.find_first_of("0123456789/") == std::string::npos ? Title : Strong);
+    if (!covers(f, s)) f = font(size, bold ? SystemBold : System);
     if (f) {
+        e.dy = (int)lroundf(size * 1.069f) - TTF_FontAscent(f);
         SDL_Surface* su = TTF_RenderUTF8_Blended(f, s.c_str(), SDL_Color{255, 255, 255, 255});
         if (su) {
             SDL_Surface* cv = SDL_ConvertSurfaceFormat(su, SDL_PIXELFORMAT_ABGR8888, 0);
@@ -524,7 +545,7 @@ float text(const std::string& s0, float x, float y, float size, Color c, Align a
     if (!e.tex.id) return 0;
     float lw = e.w / sc;
     float dx = al == Left ? x : al == Center ? x - lw / 2.0f : x - lw;
-    float X = dx * sc + xf().tx, Y = y * sc + xf().ty, Wd = e.w, Hd = e.h;
+    float X = dx * sc + xf().tx, Y = y * sc + xf().ty + e.dy, Wd = e.w, Hd = e.h;
     X = roundf(X); Y = roundf(Y);
     set_common(6, X, Y, Wd, Hd, 0, c, c, 1);
     glUniform4f(u.uv, 0, 0, 1, 1);

@@ -14,6 +14,9 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 #endif
 
 #include "core.hpp"
@@ -77,7 +80,8 @@ struct Image {
     int n = 0;
     O2nDietIo io = {this, 0, rd, wr, fl};
 
-    explicit Image(const std::string& dir) {
+    explicit Image(const std::string& dir, bool only_read = false) {
+        (void)only_read;
 #ifdef __SWITCH__
         FsFileSystem* sd = fsdevGetDeviceFileSystem("sdmc");
         while (sd && n < 64) {
@@ -89,7 +93,7 @@ struct Image {
 #else
         while (n < 64) {
             struct stat st;
-            if ((f[n] = open((dir + "/" + std::to_string(n)).c_str(), O_RDWR)) < 0) break;
+            if ((f[n] = open((dir + "/" + std::to_string(n)).c_str(), (only_read ? O_RDONLY : O_RDWR) | O_BINARY)) < 0) break;
             fstat(f[n], &st);
             uint64_t z = st.st_size;
 #endif
@@ -205,6 +209,20 @@ bool progress(void* c, uint64_t d, uint64_t t) {
 } // namespace
 
 bool found() { return g_found; }
+
+std::shared_ptr<Opened> open_parts(const std::string& dir) {
+    struct Own : Opened {
+        Image img;
+        explicit Own(const std::string& d) : img(d, true) { io = &img.io; }
+    };
+    auto o = std::make_shared<Own>(dir);
+    return o->img.n ? o : nullptr;
+}
+std::shared_ptr<Opened> open_image(const std::string& game) {
+    std::string dir = image_dir(game);
+    return dir.empty() ? nullptr : open_parts(dir);
+}
+uint32_t limit(const std::string& game) { return texture_size(game); }
 
 State check(const std::string& game) {
     g_found = false;

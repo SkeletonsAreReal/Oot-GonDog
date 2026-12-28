@@ -12,11 +12,13 @@ namespace ui {
 using rd::Color;
 
 struct Tokens {
-    bool dark;
-    Color text, sub, faint, glass, glass_hi, edge, line, accent, accent2, on_accent, shadow, field;
+    Color text, sub, faint, line, accent, accent2, on_accent, shadow, field;
 };
 extern Tokens T;
-void init_tokens(bool dark);
+void init_tokens();
+constexpr Color kGold = rd::hex(0xF7CD60), kLight = rd::hex(0xF3E2BB); // lo que va escrito sobre la madera
+rd::Tex asset(const char* name); // imagen de romfs/tema (cacheada)
+void bar(float x, float y, float w, float h, float alpha = 1); // la barra dorada de lo elegido
 
 // Animación: se acerca al objetivo de forma suave e independiente de los FPS.
 inline float approach(float cur, float target, float speed, float dt) {
@@ -52,7 +54,6 @@ rd::Tex glyph(int id, bool filled = false); // textura del glifo (cacheada)
 void icon(int id, float cx, float cy, float size, Color c, bool filled = false);
 
 void panel(float x, float y, float w, float h, float r, float alpha = 1, bool strong = false);
-void card_shadow(float x, float y, float w, float h, float r, float lift = 1);
 void button(float x, float y, float w, float h, const std::string& label, int glyph_id, bool primary, float alpha = 1);
 void chip(float x, float y, float w, float h, const std::string& label, bool selected);
 void spinner(float cx, float cy, float r, Color c);

@@ -2,6 +2,7 @@
 // Capa de plataforma: la misma app corre en la consola (libnx + EGL) y en la PC (SDL2) para probarla.
 #include <cstdint>
 #include <string>
+#include <vector>
 
 enum Btn : uint32_t {
     B_A = 1 << 0, B_B = 1 << 1, B_X = 1 << 2, B_Y = 1 << 3,
@@ -31,6 +32,7 @@ bool is_applet();
 bool dark_theme();
 // Fuente normal del sistema (datos en memoria)
 const void* font_data(size_t& size);
+std::vector<uint8_t> asset(const std::string& name); // romfs/tema/<name>
 bool keyboard(const std::string& header, const std::string& guide, const std::string& initial, std::string& out,
               int maxlen);
 void set_next_load(const std::string& nro, const std::string& args); // al salir, abrir otro .nro

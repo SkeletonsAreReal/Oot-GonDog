@@ -176,7 +176,8 @@ bool apply(const std::vector<File>& files, const Bytes& game, const Bytes& setti
     }
     say("Instalando…");
     bool ok = files.empty() || title::install(files, err);
-    if (ok && !put_ini(st.folder, game, settings, has_settings)) {
+    // Los Personajes hechos aquí siguen en el menú al cambiar de versión.
+    if (ok && !put_ini(st.folder, mods::ini(game, mods::have(st.folder)), settings, has_settings)) {
         ok = false;
         err = "No se pudieron escribir los ajustes.";
     }
@@ -416,6 +417,22 @@ bool has_new_packs(const std::string& folder) {
         if (newer) return true;
     }
     return false;
+}
+
+bool update_ini(const std::string& folder) {
+    std::string p = folder + "/game.ini";
+    Bytes old;
+    if (!read_file(p, old)) return false;
+    Bytes now = mods::ini(old, mods::have(folder));
+    if (now == old) return true;
+    std::string was = sha_hex(old.data(), old.size());
+    if (!write_file(p, now)) return false;
+    json e; // sigue siendo la misma versión, no «ajustes propios»
+    if (load_json(data("estado.json"), e) && str(e, "game_sha") == was) {
+        e["game_sha"] = sha_hex(now.data(), now.size());
+        save_json(data("estado.json"), e);
+    }
+    return true;
 }
 
 void accept_change() {

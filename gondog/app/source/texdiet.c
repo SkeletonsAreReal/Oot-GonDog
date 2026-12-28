@@ -130,7 +130,17 @@ static uint32_t levels_out(const Tex *t, uint32_t size)
     return k;
 }
 
-int64_t o2n_diet_bntx(uint8_t *d, size_t len, uint32_t size)
+/* cap: the longest side alone decides (levels_cap), not texture_size's rule. */
+static uint32_t levels_cap(const Tex *t, uint32_t cap)
+{
+    uint32_t side = t->w > t->h ? t->w : t->h, k = 0;
+    while ((side >> k) > cap && k + 1 < t->mips) {
+        k++;
+    }
+    return k;
+}
+
+static int64_t bntx_cut(uint8_t *d, size_t len, uint32_t size, bool cap)
 {
     if (len < 0x60 || len > UINT32_MAX || memcmp(d, "BNTX", 4) != 0) {
         return -1;
@@ -179,7 +189,8 @@ int64_t o2n_diet_bntx(uint8_t *d, size_t len, uint32_t size)
         if (t->off[0] > old_rlt || t->size > old_rlt - t->off[0]) {
             goto out;
         }
-        t->k = name_vat(d + name + 2, rd16(d + name)) ? 0 : levels_out(t, size);
+        t->k = cap ? levels_cap(t, size)
+                   : name_vat(d + name + 2, rd16(d + name)) ? 0 : levels_out(t, size);
         if (t->k) {
             if (!chain(t) || t->total != t->size) {
                 goto out;
@@ -263,6 +274,16 @@ int64_t o2n_diet_bntx(uint8_t *d, size_t len, uint32_t size)
 out:
     free(ts);
     return rc;
+}
+
+int64_t o2n_diet_bntx(uint8_t *d, size_t len, uint32_t size)
+{
+    return bntx_cut(d, len, size, false);
+}
+
+int64_t o2n_diet_bntx_cap(uint8_t *d, size_t len, uint32_t cap)
+{
+    return bntx_cut(d, len, cap, true);
 }
 
 /* --- the image ---------------------------------------------------------- */

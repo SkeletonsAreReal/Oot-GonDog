@@ -42,6 +42,5 @@ void set_busy_msg(const std::string& msg); // desde el hilo de trabajo
 void toast(const std::string& s);
 
 // Fondo animado por defecto ("aurora").
-void draw_aurora();
 
 } // namespace app

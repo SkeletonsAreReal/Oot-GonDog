@@ -12,6 +12,7 @@
 #include "app.hpp"
 #include "core.hpp"
 #include "icons.hpp"
+#include "lan.hpp"
 #include "logo.inc"
 #include "net.hpp"
 #include "report.hpp"
@@ -22,7 +23,7 @@ using ui::T;
 namespace {
 constexpr float DT = 1 / 60.f;
 constexpr float CX = 328, CW = 920, TOP = 116, BOT = 628; // área de la derecha
-enum Section { Versions, Textures, Reports, Github, UpdateApp };
+enum Section { Versions, Character, Reports, Github, UpdateApp };
 
 // Una fila de Versiones: un release, o una versión sin publicar que está instalada o guardada.
 struct Version {
@@ -36,10 +37,11 @@ struct Model {
     std::vector<core::Release> rel;
     std::vector<Version> ver;
     diet::State diet = diet::Unknown;
+    mods::Info mods;
     std::string net_err, self_sha;
 } g;
 
-rd::Color warn() { return rd::hex(T.dark ? 0xFBBF24 : 0xB45309); }
+rd::Color warn() { return rd::hex(0x8C1D12); }
 
 rd::Tex decode(const uint8_t* p, size_t n) {
     int w, h, c;
@@ -105,6 +107,8 @@ void load_local(Model& m) {
     m.st = core::status();
     core::trace("revisar texturas");
     m.diet = diet::check(m.st.folder);
+    core::trace("revisar personaje");
+    m.mods = mods::check(m.st.folder, m.diet);
     core::trace("armar lista");
     list_versions(m);
     core::trace("lista completa");
@@ -152,12 +156,36 @@ struct People {
 struct Compress {
     std::atomic<uint64_t> done{0}, total{0};
     std::atomic<bool> stop{false}, end{false};
+    const bool character, squeeze; // crear Personaje, comprimir, o las dos en ese orden
+    std::atomic<bool> second{false};
     diet::Result res;
+    mods::Result made;
     std::thread th;
     float t0 = app::time(), bar = 0;
-    Compress() {
+    std::shared_ptr<lan::Source> pc; // las texturas enteras, desde el navegador de una PC
+    std::string url;
+    Compress(bool make, bool diet_too, bool from_pc = false) : character(make), squeeze(diet_too) {
+        if (from_pc && !(pc = lan::open(stop, url, made.err))) { end = true; return; }
         std::string f = g.st.folder;
-        th = std::thread([this, f] { res = diet::run(f, done, total, stop); end = true; });
+        diet::State d = g.diet;
+        th = std::thread([this, f, d] {
+            if (pc) {
+                title::begin_work();
+                while (!stop && !pc->ready()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                title::end_work();
+                if (stop) { made.rc = 1; end = true; return; }
+            }
+            if (character) made = mods::run(f, d, done, total, stop, pc);
+            if (pc) pc->finish(made.rc == 0 && made.err.empty() ? "Listo. Ya puedes cerrar esta página." : made.rc == 1 ? "Se detuvo en la Switch." : made.err);
+            if (squeeze && (!character || made.rc == 0)) {
+                done = total = 0;
+                second = character;
+                res = diet::run(f, done, total, stop);
+                // La compresión cambia la tabla de tamaños: los de Personaje se ajustan a la nueva.
+                if (res.rc == 0) mods::reseal(f);
+            }
+            end = true;
+        });
     }
     ~Compress() {
         stop = true;
@@ -227,13 +255,16 @@ struct Home : Screen {
                     app::dialog("Un cambio quedó a medias", "Puedo dejar el juego como estaba antes.", {"Luego", "Restaurar"},
                                 [this](int b) { if (b == 1) restore(g.st.pending, "Todo quedó como antes"); });
                 else if (g.diet == diet::Halfway)
-                    app::dialog("La compresión se cortó", "No abras el juego todavía: hay que terminarla.", {"Luego", "Terminar"},
-                                [this](int b) { if (b == 1) compress(); });
+                    app::dialog("Se cortó a la mitad", "No abras el juego todavía: hay que terminarla.", {"Luego", "Terminar"},
+                                [this](int b) { if (b == 1) prepare(); });
                 else if (!g.st.was.empty()) changed_outside();
                 else if (g.st.new_packs) warn_packs(nullptr);
                 else if (new_app())
                     app::dialog("Hay una versión nueva de GonDog", "Se descarga, se cierra y se vuelve a abrir sola.",
                                 {"Luego", "Actualizar"}, [this](int b) { if (b == 1) update_app(); });
+                else if (must_make() || must_squeeze())
+                    app::dialog("Falta preparar el juego", "Agrega los adicionales y hace que use menos memoria. Tus partidas no se tocan.",
+                                {"Luego", "Preparar"}, [this](int b) { if (b == 1) prepare(); });
                 else announce();
             });
     }
@@ -292,9 +323,9 @@ struct Home : Screen {
                 if (!*ok) {
                     if (*err == "Cancelado.") app::toast(*err);
                     else app::dialog("No se pudo", *err);
-                } else if (g.diet == diet::Ready || g.diet == diet::Outdated) {
-                    app::dialog(msg, "Falta comprimir las texturas: el juego usa menos memoria y se ve casi igual.", {"Ahora no", "Ver"},
-                                [this](int b) { if (b == 1) { sec = Textures; in_content = true; } });
+                } else if (must_make() || must_squeeze()) {
+                    app::dialog(msg, "Falta prepararlo: agrega los adicionales y hace que use menos memoria.", {"Ahora no", "Preparar"},
+                                [this](int b) { if (b == 1) prepare(); });
                 } else app::toast(msg);
             });
     }
@@ -318,10 +349,15 @@ struct Home : Screen {
                         else change(v.name + " instalada", [r = v.rel](auto& c, auto& say, auto& e) { return core::install_release(r, c, say, e); });
                     });
     }
-    void compress() {
-        sec = Textures;
+    void prepare() {
+        const bool pc = only_pc(), make = pc || must_make(), squeeze = must_squeeze();
+        sec = Character;
         in_content = true;
-        job = std::make_unique<Compress>();
+        if (!pc && !make && !squeeze) return;
+        auto go = [=, this] { job = std::make_unique<Compress>(make, squeeze, pc); };
+        if (g.diet != diet::Ready || !squeeze) { go(); return; }
+        app::dialog("Preparar el juego", "Al final comprime las texturas, y eso no se deshace desde aquí. Guarda antes en tu PC una copia de romfs.o2n-image.",
+                    {"Ahora no", "Preparar"}, [go](int b) { if (b == 1) go(); });
     }
     void update_app() {
         const core::Release* r = core::newest_app(g.rel);
@@ -350,21 +386,25 @@ struct Home : Screen {
         if (v.installed) return v.published && g.st.edited ? "Reponer ajustes" : "";
         return v.best && !g.st.tag.empty() ? "Actualizar" : "Instalar";
     }
-    static std::string texture_button() {
-        return g.diet == diet::Ready ? "Comprimir" : g.diet == diet::Outdated ? "Actualizar" : g.diet == diet::Halfway ? "Terminar" : "";
+    // Un solo botón para todo, y siempre en el mismo orden: comprimir borra las texturas de las que sale lo demás.
+    static bool must_make() {
+        const mods::Info& m = g.mods;
+        return m.image && m.version && (!(m.have & mods::Malon) || (m.originals && (m.have & 6) != 6) || !m.fresh || !m.listed);
+    }
+    static bool must_squeeze() { return g.diet == diet::Halfway || (g.mods.version && (g.diet == diet::Ready || g.diet == diet::Outdated)); }
+    static bool only_pc() {
+        return !must_make() && !must_squeeze() && g.mods.image && g.mods.version && (g.diet == diet::Done) && (g.mods.have & 6) != 6;
+    }
+    static std::string prepare_button() {
+        return g.diet == diet::Halfway ? "Terminar" : must_make() || must_squeeze() ? "Preparar" : only_pc() ? "Agregar lo que falta" : "";
     }
     void press() {
         bool p;
         if (sec == Versions) {
             if (g.ver.empty()) refresh();
             else if (!version_button(p).empty()) install(g.ver[ver]);
-        } else if (sec == Textures && !job && !texture_button().empty()) {
-            if (g.diet == diet::Ready)
-                app::dialog("Comprimir texturas",
-                            "Tarda varios minutos. No se puede deshacer desde aquí: tendrías que copiar otra vez el juego a la SD.",
-                            {"Ahora no", "Comprimir"}, [this](int b) { if (b == 1) compress(); });
-            else compress();
-        } else if (sec == Reports) report_press();
+        } else if (sec == Character && !job && !prepare_button().empty()) prepare();
+        else if (sec == Reports) report_press();
         else if (sec == UpdateApp) update_app();
     }
 
@@ -478,12 +518,12 @@ struct Home : Screen {
 
     // ── Entrada ──
     Hints hints() override {
-        if (job) return job->stop ? Hints{} : Hints{{"B", "Pausar"}};
+        if (job) return job->stop ? Hints{} : Hints{{"B", job->pc ? "Cancelar" : "Pausar"}};
         if (sec == Reports && rep) return {{"B", "Listo"}};
         if (!in_content && sec == Github) return {{"+", "Salir"}};
         if (!in_content) return {{"+", "Salir"}, {"A", sec == UpdateApp ? "Actualizar" : "Entrar"}};
         bool p;
-        std::string l = sec == Versions ? version_button(p) : sec == Textures ? texture_button() : sec == Reports ? (rep_at < 8 ? "Elegir" : rep_at == 8 ? "Escribir" : "Crear") : "";
+        std::string l = sec == Versions ? version_button(p) : sec == Character ? prepare_button() : sec == Reports ? (rep_at < 8 ? "Elegir" : rep_at == 8 ? "Escribir" : "Crear") : "";
         Hints h{{"B", "Menú"}};
         if (sec == Versions && max_scroll > 1) h.push_back({"R", "Leer más"});
         if (!l.empty()) h.push_back({"A", l});
@@ -562,15 +602,33 @@ struct Home : Screen {
         }
     }
     void finish_job() {
-        job->th.join();
+        if (job->th.joinable()) job->th.join();
         diet::Result r = job->res;
+        mods::Result c = job->made;
+        const bool character = job->character, both = character && job->squeeze;
         job.reset();
         g.diet = diet::check(g.st.folder);
+        g.mods = mods::check(g.st.folder, g.diet);
+        g.st = core::status();
+        if (character) {
+            if (c.rc < 0 && both) app::dialog("No se pudo preparar", c.err + " No se comprimió nada: no has perdido nada.");
+            else if (c.rc < 0) app::dialog("No se pudo agregar", c.err);
+            else if (c.rc == 1) app::toast("Detenido. Puedes seguir cuando quieras.");
+            else if (both && r.rc < 0)
+                app::dialog("No se pudo terminar", (g.diet == diet::Halfway ? "No abras el juego todavía: vuelve aquí para terminar. " : "") + r.err);
+            else if (both && r.rc == 1) app::dialog("En pausa", "Puedes jugar. La próxima vez sigue donde quedó.");
+            else if (!c.err.empty()) app::dialog("Esa no es", c.err);
+            else if (only_pc())
+                app::dialog("Malon ya está", "Faltan las texturas altas y el suelo nítido: se borraron de la SD al comprimir. Se pueden agregar desde aquí.",
+                            {"Luego", "Agregar"}, [this](int b) { if (b == 1) prepare(); });
+            else app::dialog("Listo", "Ya puedes jugar. Dentro de Zelda, pulsa + y − a la vez para elegirlos.");
+            return;
+        }
         if (r.rc < 0)
-            app::dialog("No se pudo comprimir",
+            app::dialog("No se pudo terminar",
                         (g.diet == diet::Halfway ? "No abras el juego todavía: vuelve aquí para terminar. " : "") + r.err);
         else if (r.rc == 1) app::dialog("En pausa", "Puedes jugar. La próxima vez sigue donde quedó.");
-        else if (!r.cut) app::toast(r.lights ? "Luz de " + std::to_string(r.lights) + " zonas aligerada" : std::string("Ya estaba todo comprimido"));
+        else if (!r.cut) app::toast(r.lights ? "Luz de " + std::to_string(r.lights) + " zonas aligerada" : std::string("Listo"));
         else app::toast("De " + std::to_string(r.before >> 20) + " a " + std::to_string(r.after >> 20) + " MB");
     }
 
@@ -578,28 +636,28 @@ struct Home : Screen {
     void sidebar() {
         ui::panel(24, 24, 272, 672, 28);
         if (!logo) logo = decode(kLogo, sizeof(kLogo));
-        rd::image(logo, 44, 46, 72, 72, 18);
+        rd::image(logo, 52, 52, 64, 64, 14);
         rd::text("GonDog", 132, 50, 28, T.text, rd::Left, 150, true);
         rd::text(std::string("v") + core::kVersion, 133, 86, 16, T.sub, rd::Left, 150);
         pill.step(item_y(sec), DT);
-        rd::rect(36, pill.x, 248, 54, 16, rd::alpha(T.accent2, in_content ? 0.16f : 0.26f));
-        const char* names[] = {"Versiones", "Texturas", "Reportar", "GitHub", "Actualizar app"};
-        const int icons[] = {UG_GRID, UG_PHOTO, UG_NEWS, UG_USERS, UG_SPARK};
+        ui::bar(40, pill.x, 240, 54, in_content ? 0.45f : 1);
+        const char* names[] = {"Versiones", "Adicionales", "Reportar", "GitHub", "Actualizar app"};
+        const int icons[] = {UG_GRID, UG_SPARK, UG_NEWS, UG_USERS, UG_SPARK};
         for (int i = 0; i < items(); i++) {
             float y = item_y(i);
-            ui::icon(icons[i], 68, y + 27, 28, i == sec ? T.accent : T.sub);
+            ui::icon(icons[i], 68, y + 27, 28, i == sec ? T.text : T.sub);
             rd::text(names[i], 98, y + 14, 20, T.text, rd::Left, 150, i == sec);
-            if (i == Textures && !texture_button().empty()) rd::circle(264, y + 27, 5, warn());
+            if (i == Character && !prepare_button().empty()) rd::circle(264, y + 27, 5, warn());
         }
-        rd::rect(48, 576, 224, 1, 0, T.line);
+        rd::image(ui::asset("adorno.png"), 48, 566, 224, 17, 0);
         rd::text("Instalada", 48, 592, 16, T.sub);
         rd::text(g.st.label.empty() ? "…" : g.st.label, 48, 612, 22, T.text, rd::Left, 224, true);
         if (g.st.edited || !g.st.pending.empty())
             rd::text(g.st.pending.empty() ? "Con ajustes propios" : "Cambio a medias", 48, 644, 15, warn(), rd::Left, 224);
     }
     void heading(const char* a, const std::string& b) {
-        rd::text(a, CX, 34, 34, T.text, rd::Left, CW, true);
-        rd::text(b, CX + 2, 78, 18, T.sub, rd::Left, CW);
+        rd::text(a, CX, 34, 36, ui::kGold, rd::Left, CW, true);
+        rd::text(b, CX + 2, 78, 18, ui::kLight, rd::Left, CW);
     }
     void versions() {
         heading("Versiones", "Elige la que quieras y mira qué trae.");
@@ -618,7 +676,8 @@ struct Home : Screen {
         for (int i = 0; i < (int)g.ver.size(); i++) {
             const Version& v = g.ver[i];
             float y = row_y(i) - list_scroll;
-            ui::panel(LX, y, LW, LH, 18, 1, i == ver);
+            ui::panel(LX, y, LW, LH, 18);
+            if (i == ver) ui::bar(LX + 6, y + 6, LW - 12, LH - 12);
             rd::text(v.name, LX + 20, y + 11, 21, T.text, rd::Left, LW - 70, true);
             rd::text(v.sub, LX + 20, y + 41, 16, v.rel.old ? warn() : T.sub, rd::Left, LW - 70);
             if (v.installed) {
@@ -626,7 +685,7 @@ struct Home : Screen {
                 ui::icon(UG_CHECK, LX + LW - 32, y + LH / 2, 18, T.on_accent);
             }
         }
-        focus.to(LX, row_y(ver) - list_scroll, LW, LH, 18, DT);
+        focus.to(LX + 6, row_y(ver) - list_scroll + 6, LW - 12, LH - 12, 8, DT);
         if (in_content) focus.draw();
         rd::clip_pop();
 
@@ -657,44 +716,63 @@ struct Home : Screen {
             rd::text("Es la que tienes", DX + DW / 2, BOT - 28 - BH + 14, 19, T.accent, rd::Center, 0, true);
         }
     }
-    void textures() {
-        heading("Texturas", "Quita de la SD las partes que la Switch 1 nunca dibuja.");
+    bool working(float x, float y, float w) {
+        if (!job) return false;
+        if (job->pc && !job->pc->ready()) {
+            rd::text("Falta un paso en tu PC", x, y, 30, T.text, rd::Left, w, true);
+            rd::text("1. Abre esto en el navegador de tu PC:", x, y + 66, 21, T.text, rd::Left, w);
+            rd::rect(x, y + 104, w, 74, 18, T.field);
+            rd::text(job->url, x + w / 2, y + 120, 34, T.accent, rd::Center, w - 40, true);
+            rd::text("2. Suelta ahí la carpeta del juego: romfs.o2n-image", x, y + 208, 21, T.text, rd::Left, w);
+            rd::text_wrap("Es la que copiaste a la SD cuando pusiste el juego. La PC y la Switch tienen que estar en el mismo Wi-Fi.", x, y + 254, 18, T.sub, w, 26);
+            ui::spinner(x + 14, y + 356, 14, T.accent);
+            rd::text("Esperando a tu PC…", x + 44, y + 344, 19, T.sub);
+            return true;
+        }
+        uint64_t t = job->total;
+        float p = t ? std::min(1.f, (float)((double)job->done / t)) : 0;
+        job->bar = ui::approach(job->bar, p, 10, DT);
+        int s = (int)(app::time() - job->t0);
+        char pc[16], tm[24];
+        snprintf(pc, sizeof(pc), "%d %%", (int)(p * 100));
+        snprintf(tm, sizeof(tm), "%d:%02d", s / 60, s % 60);
+        rd::text(job->stop ? "Pausando…" : t ? (job->character && !job->second ? "Agregando" : "Aligerando el juego") : "Leyendo el juego…", x, y, 30, T.text, rd::Left, 0, true);
+        rd::text("No apagues la consola. Mejor si está cargando.", x, y + 48, 19, T.sub);
+        rd::rect(x, y + 120, w, 16, 8, T.field);
+        if (job->bar > 0.004f) ui::bar(x, y + 116, std::max(24.f, w * job->bar), 24);
+        rd::text(pc, x, y + 154, 22, T.text, rd::Left, 0, true);
+        rd::text(tm, x + w, y + 154, 22, T.sub, rd::Right);
+        return true;
+    }
+    void character() {
+        heading("Adicionales", "Extras opcionales para tu juego.");
         ui::panel(CX, TOP, CW, BOT - TOP, 24);
         float x = CX + 40, y = TOP + 36, w = CW - 80;
-        if (job) {
-            uint64_t t = job->total;
-            float p = t ? std::min(1.f, (float)((double)job->done / t)) : 0;
-            job->bar = ui::approach(job->bar, p, 10, DT);
-            int s = (int)(app::time() - job->t0);
-            char pc[16], tm[24];
-            snprintf(pc, sizeof(pc), "%d %%", (int)(p * 100));
-            snprintf(tm, sizeof(tm), "%d:%02d", s / 60, s % 60);
-            rd::text(job->stop ? "Pausando…" : t ? "Comprimiendo" : "Leyendo el juego…", x, y, 30, T.text, rd::Left, 0, true);
-            rd::text("No apagues la consola. Mejor si está cargando.", x, y + 48, 19, T.sub);
-            rd::rect(x, y + 120, w, 16, 8, T.field);
-            if (job->bar > 0.004f) rd::rect(x, y + 120, std::max(16.f, w * job->bar), 16, 8, T.accent);
-            rd::text(pc, x, y + 154, 22, T.text, rd::Left, 0, true);
-            rd::text(tm, x + w, y + 154, 22, T.sub, rd::Right);
-            return;
-        }
-        const char *a = "…", *b = "";
-        switch (g.diet) {
-            case diet::Done: a = "Listas"; b = diet::found() ? "Ya las habías comprimido con otra herramienta. No hay que hacer nada." : "Ya tienes la compresión más nueva."; break;
-            case diet::Ready: a = "Sin comprimir"; b = "Encontré texturas que todavía se pueden comprimir."; break;
-            case diet::Outdated: a = "Hay una mejora"; b = "Esta app trae una compresión más nueva que la que aplicaste."; break;
-            case diet::Halfway: a = "Falta terminar"; b = "Se cortó a la mitad. Termínala antes de abrir el juego."; break;
-            case diet::NotNeeded: a = "No hace falta"; b = "Solo sirve con texture_size en 128 o 256. La versión recomendada ya viene así."; break;
-            case diet::NoImage: a = "Imagen no encontrada"; b = "No encuentro romfs.o2n-image en la carpeta del juego."; break;
-            default: break;
-        }
-        rd::text(a, x, y, 30, g.diet == diet::Done ? T.accent : T.text, rd::Left, w, true);
+        if (working(x, y, w)) return;
+        const mods::Info& m = g.mods;
+        const std::string l = prepare_button();
+        const bool light = g.diet == diet::Done || g.diet == diet::Outdated, lost = light && (m.have & 6) != 6;
+        std::string a, b;
+        if (g.diet == diet::Halfway) { a = "Falta terminar"; b = "Se cortó a la mitad. Termínalo antes de abrir el juego."; }
+        else if (!m.image) { a = "Falta el juego"; b = "No encuentro romfs.o2n-image en la carpeta del juego."; }
+        else if (!m.version) { a = "Instala antes la Prueba 130"; b = "Está en Versiones. Después vuelve aquí."; }
+        else if (l == "Preparar") { a = "Prepara el juego"; b = "Un solo botón lo hace todo. Puede tardar varios minutos."; }
+        else if (only_pc()) { a = "Faltan " + std::to_string(2 - (m.have >> 1 & 1) - (m.have >> 2 & 1)); b = "Se borraron de la SD al comprimir. Se agregan con tu PC, por Wi-Fi."; }
+        else { a = "Listo"; b = "Dentro de Zelda, pulsa + y − a la vez para elegirlos."; }
+        rd::text(a, x, y, 30, a == "Listo" ? T.accent : T.text, rd::Left, w, true);
         rd::text(b, x, y + 48, 19, T.sub, rd::Left, w);
-        const char* pts[] = {"El juego usa menos memoria.", "Las texturas se ven igual. La luz de los exteriores es un poco menos fina.", "Las mejoras llegan con la app: cuando haya una, aquí saldrá «Actualizar»."};
-        for (int i = 0; i < 3; i++) {
-            ui::icon(UG_CHECK, x + 12, y + 130 + i * 44, 24, T.accent);
-            rd::text(pts[i], x + 40, y + 116 + i * 44, 20, T.text, rd::Left, w - 40);
+        const char* names[] = {"Jugar con Malon", "Link con texturas altas", "Suelo nítido", "Juego más ligero"};
+        const char* groups[] = {"Mod", "Visual", "", "Memoria"};
+        for (int i = 0; i < 4; i++) {
+            bool on = i == 3 ? g.diet == diet::Done : m.have >> i & 1;
+            float ly = y + 116 + i * 44;
+            rd::text(groups[i], x, ly, 20, T.sub, rd::Left, 120, true);
+            const float ix = x + 130;
+            if (on) ui::icon(UG_CHECK, ix + 12, ly + 14, 24, T.accent);
+            else rd::circle(ix + 12, ly + 14, 5, (i == 1 || i == 2) && lost ? warn() : T.faint);
+            rd::text(names[i], ix + 40, ly, 20, T.text, rd::Left, w - 390);
+            rd::text(on ? "Listo" : (i == 1 || i == 2) && lost ? "Falta" : "", x + w, ly + 2, 17, !on && (i == 1 || i == 2) && lost ? warn() : T.sub, rd::Right);
         }
-        std::string l = texture_button();
         if (l.empty()) return;
         ui::button(CX + 28, BOT - 28 - BH, CW - 56, BH, l, UG_SPARK, true);
         focus.to(CX + 28, BOT - 28 - BH, CW - 56, BH, BH / 2, DT);
@@ -737,7 +815,7 @@ struct Home : Screen {
     }
     void draw(float) override {
         sidebar();
-        if (sec == Textures) textures();
+        if (sec == Character) character();
         else if (sec == Reports) reports();
         else if (sec == Github) github();
         else if (sec == UpdateApp) {

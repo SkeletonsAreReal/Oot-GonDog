@@ -116,24 +116,9 @@ void toast(const std::string& s) {
 }
 
 
-void draw_aurora() {
-    using rd::hex;
-    float t = ui::g_time * 0.15f;
-    bool dk = ui::T.dark;
-    rd::rect_grad(0, 0, plat::W, plat::H, 0, dk ? hex(0x0B1220) : hex(0xEEF2FF), dk ? hex(0x111827) : hex(0xF0FDFA));
-    struct B {
-        uint32_t c;
-        float x, y, r, sx, sy, ph;
-    };
-    static const B blobs[] = {
-        {0x34D399, 0.22f, 0.30f, 360, 0.9f, 0.7f, 0.0f}, {0xFBBF24, 0.78f, 0.25f, 340, 0.7f, 1.1f, 1.7f},
-        {0x10B981, 0.65f, 0.85f, 380, 1.2f, 0.8f, 3.1f}, {0x2DD4BF, 0.15f, 0.90f, 300, 0.8f, 1.3f, 4.4f},
-    };
-    for (auto& b : blobs) {
-        float cx = (b.x + 0.08f * sinf(t * b.sx + b.ph)) * plat::W;
-        float cy = (b.y + 0.08f * cosf(t * b.sy + b.ph)) * plat::H;
-        rd::shadow(cx - b.r / 2, cy - b.r / 2, b.r, b.r, b.r / 2, b.r * 0.6f, hex(b.c, dk ? 0.55f : 0.65f));
-    }
+void draw_wood() {
+    rd::rect(0, 0, plat::W, plat::H, 0, rd::hex(0x2C1D11));
+    rd::image(ui::asset("madera.jpg"), 0, 0, plat::W, plat::H, 0);
 }
 
 // ───────── Superposiciones ─────────
@@ -242,7 +227,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "render: %s\n", err.c_str());
         return 1;
     }
-    ui::init_tokens(plat::dark_theme());
+    ui::init_tokens();
     core::trace("menu");
     g_stack.push_back({std::unique_ptr<Screen>(make_home_screen()), 1, false});
 
@@ -292,8 +277,8 @@ int main(int argc, char** argv) {
         bool drew = false;
         for (int i = front; i >= 0 && !drew; i--)
             if (!g_stack[i].s->modal()) drew = g_stack[i].s->draw_backdrop();
-        if (!drew) draw_aurora();
-        rd::backdrop_end();
+        if (!drew) draw_wood();
+        rd::backdrop_end(0); // sin vidrio, no hace falta desenfocar
 
         float fa = ui::ease_out(g_stack[front].t);
         for (int i = base; i < (int)g_stack.size(); i++) {

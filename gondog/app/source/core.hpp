@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,8 +16,13 @@ constexpr const char* kReleases = "https://api.github.com/repos/sthifen/Oot-GonD
 constexpr const char* kReleasesCopy = "https://sthifen.github.io/Oot-GonDog/releases.json";
 constexpr const char* kPeople = "https://api.github.com/repos/sthifen/Oot-GonDog/contributors?per_page=50";
 constexpr const char* kRepo = "https://github.com/sthifen/Oot-GonDog";
+#ifdef GONDOG_PC // el programa de PC (pc/): se para en la raíz de la tarjeta
+constexpr const char* kData = "switch/gondog";
+constexpr const char* kGames = "switch/ounce2nx/games";
+#else
 constexpr const char* kData = "sdmc:/switch/gondog";
 constexpr const char* kGames = "sdmc:/switch/ounce2nx/games";
+#endif
 
 struct Asset {
     std::string url, sha; // sha256 en hexadecimal
@@ -83,6 +89,7 @@ bool read_file(const std::string& path, Bytes& out);
 bool write_file(const std::string& path, const Bytes& data); // entera y comprobada, o no cambia
 bool exists(const std::string& path);
 bool make_dirs(const std::string& path);
+bool update_ini(const std::string& folder); // pone o quita la sección Personaje según lo que haya en mods/
 } // namespace core
 
 // Número de versión de la app (VERSION).
@@ -101,6 +108,9 @@ void begin_work(); // sin suspensión ni cierre mientras se escribe
 void end_work();
 } // namespace title
 
+extern "C" {
+#include "o2n/texdiet.h"
+}
 // Compresión de texturas (o2n/texdiet.h) sobre la imagen del juego en la SD.
 namespace diet {
 // Sube este número cuando cambie lo que hace la compresión: quien ya comprimió verá «Actualizar».
@@ -109,6 +119,10 @@ constexpr int kRecipe = 2;
 bool found(); // ya venían recortadas de otra herramienta: se reconoció por las texturas mismas
 enum State { Unknown, NoImage, NotNeeded, Ready, Halfway, Done, Outdated };
 State check(const std::string& game_folder);
+struct Opened { const O2nDietIo* io = nullptr; virtual ~Opened() {} };
+std::shared_ptr<Opened> open_image(const std::string& game_folder); // nullptr si no está
+std::shared_ptr<Opened> open_parts(const std::string& image_folder); // la carpeta con 0, 1, 2…; solo para leer
+uint32_t limit(const std::string& game_folder);                     // texture_size
 struct Result {
     int rc = -1; // 0 lista, 1 en pausa, -1 error
     uint32_t cut = 0, lights = 0, lights_left = 0;
@@ -118,3 +132,29 @@ struct Result {
 Result run(const std::string& game_folder, std::atomic<uint64_t>& done, std::atomic<uint64_t>& total,
            const std::atomic<bool>& stop);
 } // namespace diet
+
+// Personaje: Malon, texturas completas y suelo nítido (mods.cpp).
+namespace mods {
+enum : unsigned { Malon = 1, Hd = 2, Floor = 4 };
+struct Info {
+    bool image = false;     // está la imagen del juego, y sin nada a medias
+    bool version = false;   // el NSP instalado sabe usarlos
+    bool originals = false; // las texturas de la SD están sin comprimir: se pueden hacer Hd y Floor
+    bool fresh = true;      // hechos sobre la tabla de tamaños que tiene el juego ahora
+    bool listed = true;     // salen en el menú del juego
+    unsigned have = 0;
+};
+unsigned have(const std::string& game_folder);
+Info check(const std::string& game_folder, diet::State d);
+bool ini_ok(const core::Bytes& game_ini);
+core::Bytes ini(const core::Bytes& game_ini, unsigned have);
+std::string reseal(const std::string& game_folder); // después de comprimir; "" si salió bien
+struct Result {
+    int rc = -1; // 0 listo, 1 en pausa, -1 error
+    unsigned have = 0;
+    std::string err;
+};
+// originals: la imagen sin comprimir, cuando la del juego ya lo está (vacío = la del juego).
+Result run(const std::string& game_folder, diet::State d, std::atomic<uint64_t>& done, std::atomic<uint64_t>& total,
+           const std::atomic<bool>& stop, std::shared_ptr<diet::Opened> originals = nullptr);
+} // namespace mods
