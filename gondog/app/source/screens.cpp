@@ -163,9 +163,10 @@ struct Compress {
     std::atomic<uint64_t> done{0}, total{0};
     std::atomic<bool> stop{false}, end{false};
     const bool character, squeeze; // crear Personaje, comprimir, o las dos en ese orden
-    std::atomic<bool> second{false};
+    std::atomic<bool> second{false}, fixing{false};
     diet::Result res;
     mods::Result made;
+    bool fixed = false; // las partes estaban revueltas y ya no: falta comprimir antes de jugar
     Model after; // cómo quedó
     std::thread th;
     float t0 = app::time(), bar = 0;
@@ -175,14 +176,26 @@ struct Compress {
         if (from_pc && !(pc = lan::open(g.st.folder, stop, url, made.err))) { end = true; return; }
         std::string f = g.st.folder;
         diet::State d = g.diet;
-        th = std::thread([this, f, d] {
+        th = std::thread([this, f, d0 = d] {
+            diet::State d = d0;
+            if (d == diet::Mixed) {
+                core::trace("reparar");
+                fixing = true;
+                diet::Result r = diet::repair(f, done, total, stop);
+                core::trace(("reparar: " + std::to_string(r.rc) + ", " + std::to_string(r.cut) + " " + r.err).c_str());
+                fixed = r.rc == 0;
+                fixing = false;
+                done = total = 0;
+                if (!fixed) { made.rc = r.rc; made.err = r.err; }
+                else d = diet::check(f);
+            }
             if (pc) {
                 title::begin_work();
                 while (!stop && !pc->ready()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 title::end_work();
                 if (stop) { made.rc = 1; end = true; return; }
             }
-            if (character) made = mods::run(f, d, done, total, stop, pc);
+            if (character && d != diet::Mixed) made = mods::run(f, d, done, total, stop, pc);
             if (pc) pc->finish(made.rc == 0 && made.err.empty() ? "Listo. Ya puedes cerrar esta página." : made.rc == 1 ? "Se detuvo en la Switch." : made.err);
             if (squeeze && (!character || made.rc == 0)) {
                 done = total = 0;
@@ -270,6 +283,9 @@ struct Home : Screen {
                                 [this](int b) { if (b == 1) restore(g.st.pending, "Todo quedó como antes"); });
                 else if (g.diet == diet::Halfway)
                     app::dialog("Se cortó a la mitad", "No abras el juego todavía: hay que terminarla.", {"Luego", "Terminar"},
+                                [this](int b) { if (b == 1) prepare(); });
+                else if (g.diet == diet::Mixed && g.mods.version)
+                    app::dialog("El juego no va a abrir así", "Hay archivos de antes y de después de comprimir revueltos, y así el juego no abre. Se arregla aquí, sin PC.", {"Luego", "Reparar"},
                                 [this](int b) { if (b == 1) prepare(); });
                 else if (!g.st.was.empty()) changed_outside();
                 else if (g.st.new_packs) warn_packs(nullptr);
@@ -368,7 +384,7 @@ struct Home : Screen {
                     });
     }
     void prepare() {
-        const bool pc = only_pc(), make = pc || must_make(), squeeze = must_squeeze();
+        const bool pc = only_pc(), make = pc || must_make() || g.diet == diet::Mixed, squeeze = must_squeeze();
         sec = Character;
         in_content = true;
         if (!pc && !make && !squeeze) return;
@@ -409,12 +425,12 @@ struct Home : Screen {
         const mods::Info& m = g.mods;
         return m.image && m.version && (!(m.have & mods::Malon) || (m.originals && (m.have & 6) != 6) || !m.fresh || !m.listed);
     }
-    static bool must_squeeze() { return g.diet == diet::Halfway || (g.mods.version && (g.diet == diet::Ready || g.diet == diet::Outdated)); }
+    static bool must_squeeze() { return g.diet == diet::Halfway || (g.mods.version && (g.diet == diet::Ready || g.diet == diet::Outdated || g.diet == diet::Mixed)); }
     static bool only_pc() {
         return !must_make() && !must_squeeze() && g.mods.image && g.mods.version && (g.diet == diet::Done) && (g.mods.have & 6) != 6;
     }
     static std::string prepare_button() {
-        return g.diet == diet::Halfway ? "Terminar" : must_make() || must_squeeze() ? "Preparar" : only_pc() ? "Agregar lo que falta" : "";
+        return g.diet == diet::Halfway ? "Terminar" : g.diet == diet::Mixed && must_squeeze() ? "Reparar" : must_make() || must_squeeze() ? "Preparar" : only_pc() ? "Agregar lo que falta" : "";
     }
     void press() {
         bool p;
@@ -623,7 +639,7 @@ struct Home : Screen {
         if (job->th.joinable()) job->th.join();
         diet::Result r = job->res;
         mods::Result c = job->made;
-        const bool character = job->character, both = character && job->squeeze;
+        const bool fixed = job->fixed, character = job->character, both = character && job->squeeze;
         if (!job->after.st.label.empty()) { // vacío: ni siquiera empezó
             g.st = job->after.st;
             g.diet = job->after.diet;
@@ -633,6 +649,7 @@ struct Home : Screen {
         if (character) {
             if (c.rc < 0 && both) app::dialog("No se pudo preparar", c.err + " No se comprimió nada: no has perdido nada.");
             else if (c.rc < 0) app::dialog("No se pudo agregar", c.err);
+            else if (fixed && (c.rc == 1 || r.rc == 1)) app::dialog("Falta terminar", "No abras el juego todavía: vuelve a pulsar Preparar para terminar.");
             else if (c.rc == 1) app::toast("Detenido. Puedes seguir cuando quieras.");
             else if (both && r.rc < 0)
                 app::dialog("No se pudo terminar", (g.diet == diet::Halfway ? "No abras el juego todavía: vuelve aquí para terminar. " : "") + r.err);
@@ -745,7 +762,7 @@ struct Home : Screen {
             rd::text(job->url, x + w / 2, y + 120, 34, T.accent, rd::Center, w - 40, true);
             const bool one = job->pc->names.find(' ') == std::string::npos;
             rd::text((one ? "2. Suelta ahí el archivo " : "2. Suelta ahí solo los archivos ") + job->pc->names, x, y + 208, 21, T.text, rd::Left, w, true);
-            rd::text_wrap("Están en tu PC, en la carpeta romfs.o2n-image original. Los de la SD no sirven. La PC y la Switch tienen que estar en el mismo Wi-Fi.", x, y + 254, 18, T.sub, w, 26);
+            rd::text_wrap("Suéltalos en esa página. NO los copies a la SD: el juego dejaría de abrir. Están en tu PC, en la carpeta romfs.o2n-image original. PC y Switch, en el mismo Wi-Fi.", x, y + 254, 18, T.sub, w, 26);
             ui::spinner(x + 14, y + 356, 14, T.accent);
             rd::text("Esperando a tu PC…", x + 44, y + 344, 19, T.sub);
             return true;
@@ -759,7 +776,7 @@ struct Home : Screen {
         snprintf(tm, sizeof(tm), "%d:%02d", s / 60, s % 60);
         const bool last = t && job->done >= t; // ya no hay nada que contar, pero falta guardar
         if (last) snprintf(pc, sizeof(pc), "99 %%");
-        rd::text(job->stop ? "Pausando…" : last ? "Últimos ajustes…" : t ? (job->character && !job->second ? "Agregando" : "Aligerando el juego") : "Leyendo el juego…", x, y, 30, T.text, rd::Left, 0, true);
+        rd::text(job->stop ? "Pausando…" : last ? "Últimos ajustes…" : t ? (job->fixing ? "Reparando" : job->character && !job->second ? "Agregando" : "Aligerando el juego") : "Leyendo el juego…", x, y, 30, T.text, rd::Left, 0, true);
         rd::text(last ? "Ya casi. Puede tardar un poco: no apagues la consola." : "No apagues la consola. Mejor si está cargando.", x, y + 48, 19, T.sub);
         rd::rect(x, y + 120, w, 16, 8, T.field);
         if (job->bar > 0.004f) ui::bar(x, y + 116, std::max(24.f, w * job->bar), 24);
@@ -778,6 +795,7 @@ struct Home : Screen {
         std::string a, b;
         if (g.diet == diet::InTitle) { a = "Listo"; b = "Tienes el juego en un solo NSP: ya viene preparado."; }
         else if (g.diet == diet::Halfway) { a = "Falta terminar"; b = "Se cortó a la mitad. Termínalo antes de abrir el juego."; }
+        else if (g.diet == diet::Mixed) { a = "Hay archivos revueltos"; b = "Unos son de antes de comprimir y otros de después: así el juego no abre. Se repara aquí, sin PC."; }
         else if (!m.image) { a = "Falta el juego"; b = "No encuentro romfs.o2n-image en la carpeta del juego."; }
         else if (!m.version) { a = "Instala antes la Prueba 130"; b = "Está en Versiones. Después vuelve aquí."; }
         else if (l == "Preparar") { a = "Prepara el juego"; b = "Un solo botón lo hace todo. Puede tardar varios minutos."; }

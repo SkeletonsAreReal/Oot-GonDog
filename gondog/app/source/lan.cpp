@@ -34,7 +34,7 @@ h1{font:700 32px "Palatino Linotype",Palatino,Georgia,serif;margin:0 0 18px;colo
 input{display:none}#m{font-size:21px;font-weight:600;color:#f3e2bb}
 </style></head><body><h1>Texturas altas y suelo nítido</h1>
 <div id="z"><span id="q"></span><br><label>O búscalos<input type="file" id="f" multiple></label></div>
-<p id="m"></p><p>Están en tu PC, dentro de la carpeta <b>romfs.o2n-image</b> que copiaste a la SD cuando pusiste el juego. No sirven los de la SD: ya están comprimidos. No se cambia nada en tu PC.</p>
+<p id="m"></p><p>Están en tu PC, dentro de la carpeta <b>romfs.o2n-image</b> que copiaste a la SD cuando pusiste el juego. No sirven los de la SD: ya están comprimidos. <b>No los copies a la SD</b>: suéltalos solo aquí. No se cambia nada en tu PC.</p>
 <script>
 const at=location.pathname.replace(/\/$/,'')
 const say=t=>{document.getElementById('m').textContent=t}

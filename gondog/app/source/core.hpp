@@ -121,7 +121,7 @@ namespace diet {
 // 1 texturas; 2 además la luz precalculada de los exteriores.
 constexpr int kRecipe = 2;
 bool found(); // ya venían recortadas de otra herramienta: se reconoció por las texturas mismas
-enum State { Unknown, NoImage, NotNeeded, Ready, Halfway, Done, Outdated, InTitle };
+enum State { Unknown, NoImage, NotNeeded, Ready, Halfway, Done, Outdated, InTitle, Mixed }; // Mixed: partes de antes y de después de comprimir, revueltas
 State check(const std::string& game_folder);
 struct Opened { const O2nDietIo* io = nullptr; std::vector<uint64_t> parts; virtual ~Opened() {} };
 std::shared_ptr<Opened> open_image(const std::string& game_folder); // nullptr si no está
@@ -135,6 +135,8 @@ struct Result {
 };
 Result run(const std::string& game_folder, std::atomic<uint64_t>& done, std::atomic<uint64_t>& total,
            const std::atomic<bool>& stop);
+// Mixed: anota otra vez lo que ocupa cada archivo, leído de los datos mismos. No toca los datos. rc como run().
+Result repair(const std::string& game_folder, std::atomic<uint64_t>& done, std::atomic<uint64_t>& total, const std::atomic<bool>& stop);
 } // namespace diet
 
 // Personaje: Malon, texturas completas y suelo nítido (mods.cpp).
