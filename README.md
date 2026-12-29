@@ -82,7 +82,7 @@ Actualizar ya no es copiar archivos a mano.
 
 - **Versiones:** instala la que quieras, con respaldo de la anterior.
 - **Adicionales:** con un botón agrega a Malon, las texturas altas de Link y el suelo nítido, y aligera el juego. Todo sale de tu copia, en la propia consola.
-- **¿Ya habías comprimido?** Pulsa **Agregar lo que falta** y suelta tu `romfs.o2n-image` original en la página que abre la Switch.
+- **¿Ya habías comprimido?** Pulsa **Agregar lo que falta** y suelta solo los archivos `3` y `4` de tu `romfs.o2n-image` original en la página que abre la Switch.
 - **Reportar:** junta los registros y los bajas al celular con un QR.
 - **Avisos:** te dice cuando sale algo nuevo, también de la app.
 

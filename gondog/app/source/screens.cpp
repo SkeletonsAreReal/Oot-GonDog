@@ -23,7 +23,7 @@ using ui::T;
 namespace {
 constexpr float DT = 1 / 60.f;
 constexpr float CX = 328, CW = 920, TOP = 116, BOT = 628; // área de la derecha
-enum Section { Versions, Character, Reports, Github, UpdateApp };
+enum Section { Versions, Character, Mods, Reports, Github, UpdateApp };
 
 // Una fila de Versiones: un release, o una versión sin publicar que está instalada o guardada.
 struct Version {
@@ -172,7 +172,7 @@ struct Compress {
     std::shared_ptr<lan::Source> pc; // las texturas enteras, desde el navegador de una PC
     std::string url;
     Compress(bool make, bool diet_too, bool from_pc = false) : character(make), squeeze(diet_too) {
-        if (from_pc && !(pc = lan::open(stop, url, made.err))) { end = true; return; }
+        if (from_pc && !(pc = lan::open(g.st.folder, stop, url, made.err))) { end = true; return; }
         std::string f = g.st.folder;
         diet::State d = g.diet;
         th = std::thread([this, f, d] {
@@ -538,7 +538,7 @@ struct Home : Screen {
     Hints hints() override {
         if (job) return job->stop ? Hints{} : Hints{{"B", job->pc ? "Cancelar" : "Pausar"}};
         if (sec == Reports && rep) return {{"B", "Listo"}};
-        if (!in_content && sec == Github) return {{"+", "Salir"}};
+        if (!in_content && (sec == Github || sec == Mods)) return {{"+", "Salir"}};
         if (!in_content) return {{"+", "Salir"}, {"A", sec == UpdateApp ? "Actualizar" : "Entrar"}};
         bool p;
         std::string l = sec == Versions ? version_button(p) : sec == Character ? prepare_button() : sec == Reports ? (rep_at < 8 ? "Elegir" : rep_at == 8 ? "Escribir" : "Crear") : "";
@@ -547,7 +547,7 @@ struct Home : Screen {
         if (!l.empty()) h.push_back({"A", l});
         return h;
     }
-    int items() const { return new_app() ? 5 : 4; }
+    int items() const { return new_app() ? 6 : 5; }
     static float item_y(int i) { return i == UpdateApp ? 486 : 170 + i * 62.f; }
     static constexpr float LX = CX, LW = 268, LH = 74, DX = CX + LW + 20, DW = CW - LW - 20;
     static float row_y(int i) { return TOP + i * (LH + 10); }
@@ -573,7 +573,7 @@ struct Home : Screen {
             if ((in.rep & B_UP) && sec > 0) sec--;
             if (in.down & (B_A | B_RIGHT)) {
                 if (sec == UpdateApp) { if (in.down & B_A) update_app(); }
-                else in_content = sec != Github;
+                else in_content = sec != Github && sec != Mods;
                 return;
             }
         } else {
@@ -616,7 +616,7 @@ struct Home : Screen {
                 return;
             }
             float x = sec == Versions ? DX : LX, w = sec == Versions ? DW : CW;
-            if (sec != Github && ui::hit(in, x + 28, BOT - 28 - BH, w - 56, BH)) { in_content = true; press(); }
+            if (sec != Github && sec != Mods && ui::hit(in, x + 28, BOT - 28 - BH, w - 56, BH)) { in_content = true; press(); }
         }
     }
     void finish_job() {
@@ -637,7 +637,7 @@ struct Home : Screen {
             else if (both && r.rc < 0)
                 app::dialog("No se pudo terminar", (g.diet == diet::Halfway ? "No abras el juego todavía: vuelve aquí para terminar. " : "") + r.err);
             else if (both && r.rc == 1) app::dialog("En pausa", "Puedes jugar. La próxima vez sigue donde quedó.");
-            else if (!c.err.empty()) app::dialog("Esa no es", c.err);
+            else if (!c.err.empty()) app::dialog("Esos no sirven", c.err);
             else if (only_pc())
                 app::dialog("Malon ya está", "Faltan las texturas altas y el suelo nítido: se borraron de la SD al comprimir. Se pueden agregar desde aquí.",
                             {"Luego", "Agregar"}, [this](int b) { if (b == 1) prepare(); });
@@ -661,8 +661,8 @@ struct Home : Screen {
         rd::text(std::string("v") + core::kVersion, 133, 86, 16, T.sub, rd::Left, 150);
         pill.step(item_y(sec), DT);
         ui::bar(40, pill.x, 240, 54, in_content ? 0.45f : 1);
-        const char* names[] = {"Versiones", "Adicionales", "Reportar", "GitHub", "Actualizar app"};
-        const int icons[] = {UG_GRID, UG_SPARK, UG_NEWS, UG_USERS, UG_SPARK};
+        const char* names[] = {"Versiones", "Adicionales", "Mods", "Reportar", "GitHub", "Actualizar app"};
+        const int icons[] = {UG_GRID, UG_SPARK, UG_USER, UG_NEWS, UG_USERS, UG_SPARK};
         for (int i = 0; i < items(); i++) {
             float y = item_y(i);
             ui::icon(icons[i], 68, y + 27, 28, i == sec ? T.text : T.sub);
@@ -743,8 +743,9 @@ struct Home : Screen {
             rd::text("1. Abre esto en el navegador de tu PC:", x, y + 66, 21, T.text, rd::Left, w);
             rd::rect(x, y + 104, w, 74, 18, T.field);
             rd::text(job->url, x + w / 2, y + 120, 34, T.accent, rd::Center, w - 40, true);
-            rd::text("2. Suelta ahí la carpeta del juego: romfs.o2n-image", x, y + 208, 21, T.text, rd::Left, w);
-            rd::text_wrap("Es la que copiaste a la SD cuando pusiste el juego. La PC y la Switch tienen que estar en el mismo Wi-Fi.", x, y + 254, 18, T.sub, w, 26);
+            const bool one = job->pc->names.find(' ') == std::string::npos;
+            rd::text((one ? "2. Suelta ahí el archivo " : "2. Suelta ahí solo los archivos ") + job->pc->names, x, y + 208, 21, T.text, rd::Left, w, true);
+            rd::text_wrap("Están en tu PC, en la carpeta romfs.o2n-image original. Los de la SD no sirven. La PC y la Switch tienen que estar en el mismo Wi-Fi.", x, y + 254, 18, T.sub, w, 26);
             ui::spinner(x + 14, y + 356, 14, T.accent);
             rd::text("Esperando a tu PC…", x + 44, y + 344, 19, T.sub);
             return true;
@@ -801,6 +802,14 @@ struct Home : Screen {
         focus.to(CX + 28, BOT - 28 - BH, CW - 56, BH, BH / 2, DT);
         if (in_content) focus.draw();
     }
+    void mods_soon() {
+        heading("Mods", "Más formas de cambiar tu juego.");
+        ui::panel(CX, TOP, CW, BOT - TOP, 24);
+        const float x = CX + 40, y = TOP + 36, w = CW - 80;
+        rd::text("Próximamente", x, y, 34, T.accent, rd::Left, w, true);
+        rd::text_wrap("Aquí podrás poner mods hechos por la comunidad, como otros personajes.", x, y + 62, 21, T.text, w, 30);
+        rd::text_wrap("Mientras tanto, en Adicionales ya puedes jugar con Malon.", x, y + 128, 19, T.sub, w, 28);
+    }
     void github() {
         heading("GitHub", "Quiénes lo hacen y dónde está el código.");
         const float W = 580, QX = CX + W + 20, QW = CW - W - 20;
@@ -839,6 +848,7 @@ struct Home : Screen {
     void draw(float) override {
         sidebar();
         if (sec == Character) character();
+        else if (sec == Mods) mods_soon();
         else if (sec == Reports) reports();
         else if (sec == Github) github();
         else if (sec == UpdateApp) {

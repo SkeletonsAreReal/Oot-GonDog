@@ -33,22 +33,19 @@ h1{font:700 32px "Palatino Linotype",Palatino,Georgia,serif;margin:0 0 18px;colo
 #z.on{background:#f7dc8c}label{display:inline-block;margin-top:18px;padding:12px 24px;border-radius:9px;border:2px solid #86541a;background:linear-gradient(#fbdc86,#f3c550);color:#3a2110;font-size:17px;cursor:pointer}
 input{display:none}#m{font-size:21px;font-weight:600;color:#f3e2bb}
 </style></head><body><h1>Texturas altas y suelo nítido</h1>
-<div id="z">Suelta aquí la carpeta <b>romfs.o2n-image</b><br><label>O búscala<input type="file" id="f" webkitdirectory multiple></label></div>
-<p id="m"></p><p>Es la carpeta que copiaste a la SD cuando pusiste el juego, la que tiene los archivos 0, 1, 2, 3 y 4. No se cambia nada en tu PC.</p>
+<div id="z"><span id="q"></span><br><label>O búscalos<input type="file" id="f" multiple></label></div>
+<p id="m"></p><p>Están en tu PC, dentro de la carpeta <b>romfs.o2n-image</b> que copiaste a la SD cuando pusiste el juego. No sirven los de la SD: ya están comprimidos. No se cambia nada en tu PC.</p>
 <script>
 const at=location.pathname.replace(/\/$/,'')
 const say=t=>{document.getElementById('m').textContent=t}
 const sleep=t=>new Promise(r=>setTimeout(r,t))
-// files: [{path, file}] -> los trozos 0, 1, 2... de una misma carpeta, en orden
-function parts(files){
-  const d={}
-  for(const f of files){const i=f.path.lastIndexOf('/'),n=f.path.slice(i+1);if(/^\d+$/.test(n))(d[f.path.slice(0,i+1)]??={})[n]=f.file}
-  for(const k in d){const v=[];while(d[k][v.length])v.push(d[k][v.length]);if(v.length&&v[0].size>1048576)return v}
-  return null
-}
-async function serve(v){
-  const size=v.reduce((a,f)=>a+f.size,0)
-  const cut=(o,n)=>{const r=[];for(const f of v){if(n&&o<f.size){const m=Math.min(n,f.size-o);r.push(f.slice(o,o+m));o+=m;n-=m}o-=f.size}return r.length==1?r[0]:new Blob(r)}
+const SIZES=[/*SIZES*/],NEED=[/*NEED*/],got={}
+const list=v=>v.length<2?v.join(''):v.slice(0,-1).join(', ')+' y '+v[v.length-1]
+const ask=v=>(v.length<2?'el archivo ':'los archivos ')+list(v)
+async function serve(){
+  const size=SIZES.reduce((a,b)=>a+b,0)
+  // la Switch solo pide de los que hacen falta, y nunca a caballo entre dos
+  const cut=(o,n)=>{let i=0;while(o>=SIZES[i])o-=SIZES[i++];return got[i].slice(o,o+n)}
   let id=0,body='',miss=0
   say('Enviando a la Switch… No cierres esta página.')
   for(;;){
@@ -61,28 +58,83 @@ async function serve(v){
   }
 }
 let busy=false
+// files: File[]. Se pueden soltar juntos, de uno en uno, o la carpeta entera.
 async function go(files){
   if(busy)return
-  const v=parts(files)
-  if(!v)return say('Ahí no está. Busca la carpeta romfs.o2n-image.')
-  busy=true;await serve(v);busy=false
+  let odd=''
+  for(const f of files){
+    if(!/^\d+$/.test(f.name)||!NEED.includes(+f.name))continue
+    if(f.size==SIZES[+f.name])got[+f.name]=f;else if(!got[+f.name])odd=f.name
+  }
+  const left=NEED.filter(n=>!got[n])
+  if(left.length)return say(odd?'El '+odd+' no es el de tu juego: pesa distinto.':left.length<NEED.length?'Bien. Ahora suelta '+ask(left)+'.':'Esos no son. Hacen falta '+ask(left)+'.')
+  busy=true;await serve();busy=false
 }
-async function walk(e,path,out,depth){
-  if(e.isFile){if(/^\d+$/.test(e.name))out.push({path:path+e.name,file:await new Promise((a,b)=>e.file(a,b))});return}
+async function walk(e,out,depth){
+  if(e.isFile){if(/^\d+$/.test(e.name))out.push(await new Promise((a,b)=>e.file(a,b)));return}
   if(depth>7)return
-  const r=e.createReader();for(;;){const l=await new Promise((a,b)=>r.readEntries(a,b));if(!l.length)break;for(const c of l)await walk(c,path+e.name+'/',out,depth+1)}
+  const r=e.createReader();for(;;){const l=await new Promise((a,b)=>r.readEntries(a,b));if(!l.length)break;for(const c of l)await walk(c,out,depth+1)}
 }
 if(typeof document!='undefined'){
   const z=document.getElementById('z')
+  document.getElementById('q').innerHTML='Suelta aquí '+ask(NEED).replace(/\d+/g,'<b>$&</b>')
   addEventListener('dragover',e=>{e.preventDefault();z.className='on'});addEventListener('dragleave',()=>{z.className=''})
   addEventListener('drop',async e=>{e.preventDefault();z.className='';say('Buscando…');const l=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry()).filter(Boolean),out=[]
-    try{for(const x of l)await walk(x,'',out,0)}catch(x){}
+    try{for(const x of l)await walk(x,out,0)}catch(x){}
     go(out)})
-  document.getElementById('f').onchange=e=>go([...e.target.files].map(f=>({path:f.webkitRelativePath||f.name,file:f})))
+  document.getElementById('f').onchange=e=>{const l=[...e.target.files];e.target.value='';go(l)}
 }
 </script></body></html>)HTML";
 
+std::string fill_in(std::string page, const char* mark, const std::string& s) {
+    size_t p = page.find(mark);
+    return p == std::string::npos ? page : page.replace(p, strlen(mark), s);
+}
+
+// Los trozos con texturas de Tex/ y el que guarda la tabla de archivos: lo que comprimir cambia y aquí se usa.
+std::vector<bool> needed(const diet::Opened& sd) {
+    std::vector<bool> v(sd.parts.size());
+    auto mark = [&](uint64_t o, uint64_t n) {
+        for (size_t i = 0; i < v.size() && n; o -= std::min(o, sd.parts[i]), i++)
+            if (o < sd.parts[i]) {
+                v[i] = true;
+                uint64_t m = std::min(n, sd.parts[i] - o);
+                n -= m;
+                o += m;
+            }
+    };
+    auto u32 = [](const core::Bytes& b, size_t o) { uint32_t x; memcpy(&x, &b[o], 4); return x; };
+    auto u64 = [](const core::Bytes& b, size_t o) { uint64_t x; memcpy(&x, &b[o], 8); return x; };
+    auto get = [&](uint64_t o, uint64_t n) {
+        core::Bytes b;
+        if (!n || n > (64u << 20) || o > sd.io->size || n > sd.io->size - o) return b;
+        b.resize(n);
+        if (sd.io->read(sd.io->ctx, o, b.data(), n)) b.clear();
+        return b;
+    };
+    core::Bytes h = get(0, 0x50);
+    if (h.empty() || u64(h, 0) != 0x50) return {};
+    core::Bytes dt = get(u64(h, 0x18), u64(h, 0x20)), ft = get(u64(h, 0x38), u64(h, 0x40));
+    uint64_t tex = 0;
+    for (uint64_t e = 0; e + 0x18 <= dt.size();) {
+        uint32_t n = u32(dt, e + 0x14);
+        if (n > dt.size() - e - 0x18) return {};
+        if (e && !u32(dt, e) && n == 3 && !memcmp(&dt[e + 0x18], "Tex", 3)) tex = e;
+        e += 0x18 + ((n + 3ull) & ~3ull);
+    }
+    if (!tex) return {};
+    mark(u64(h, 0x38), u64(h, 0x40));
+    for (uint64_t e = 0; e + 0x20 <= ft.size();) {
+        if (u32(ft, e) == tex) mark(u64(h, 0x48) + u64(ft, e + 8), u64(ft, e + 0x10));
+        e += 0x20 + ((u32(ft, e + 0x1C) + 3ull) & ~3ull);
+    }
+    return v;
+}
+
 struct Lan : Source {
+    std::shared_ptr<diet::Opened> sd; // la imagen de la SD
+    std::vector<bool> need;
+    std::string page;
     O2nDietIo own = {this, 0, rd, nullptr, nullptr};
     const std::atomic<bool>& stop;
     std::string path;
@@ -116,8 +168,23 @@ struct Lan : Source {
         cv.notify_all();
         std::this_thread::sleep_for(2500ms); // que la página alcance a leerlo
     }
+    // Cada trozo, de donde toque.
     static int rd(void* c, uint64_t o, void* b, size_t n) {
         Lan& s = *(Lan*)c;
+        uint64_t base = 0;
+        for (size_t i = 0; i < s.need.size() && n; base += s.sd->parts[i++]) {
+            const uint64_t end = base + s.sd->parts[i];
+            if (o >= end) continue;
+            const size_t m = std::min<uint64_t>(n, end - o);
+            if (s.need[i] ? s.remote(o, b, m) : s.sd->io->read(s.sd->io->ctx, o, b, m)) return 1;
+            o += m;
+            b = (uint8_t*)b + m;
+            n -= m;
+        }
+        return n != 0;
+    }
+    int remote(uint64_t o, void* b, size_t n) {
+        Lan& s = *this;
         std::unique_lock<std::mutex> l(s.mu);
         s.id++;
         s.off = o;
@@ -170,7 +237,7 @@ struct Lan : Source {
         if (a == std::string::npos) return;
         url = url.substr(a + 1, url.find(' ', a + 1) - a - 1);
         if (!head.compare(0, 4, "GET ")) {
-            if (url == path || url == path + "/") reply(s, kPage, "text/html; charset=utf-8");
+            if (url == path || url == path + "/") reply(s, page, "text/html; charset=utf-8");
             else reply(s, "No encontrado", "text/plain", "404 Not Found");
             return;
         }
@@ -198,8 +265,8 @@ struct Lan : Source {
             to = nullptr;
             cv.notify_all();
         }
-        if (!size && total > 1u << 20) own.size = size = total;
-        else if (total != size) { l.unlock(); reply(s, "end Ya hay otra carpeta en marcha."); return; }
+        if (total != own.size) { l.unlock(); reply(s, "end Esta página es de antes. Ábrela otra vez."); return; }
+        size = total;
         const uint64_t last = to ? 0 : id;
         cv.wait_for(l, 1000ms, [&] { return !run || !end.empty() || (to && id != last); });
         std::string r = !end.empty() ? "end " + end : to ? std::to_string(id) + " " + std::to_string(off) + " " + std::to_string(len) : "wait";
@@ -224,10 +291,25 @@ struct Lan : Source {
 };
 } // namespace
 
-std::shared_ptr<Source> open(const std::atomic<bool>& stop, std::string& url, std::string& err) {
+std::shared_ptr<Source> open(const std::string& game, const std::atomic<bool>& stop, std::string& url, std::string& err) {
     std::string ip = local_ip();
     if (ip.empty()) { err = "Conecta la Switch al Wi-Fi y prueba otra vez."; return nullptr; }
     auto s = std::make_shared<Lan>(stop);
+    s->sd = diet::open_image(game);
+    if (s->sd) s->need = needed(*s->sd);
+    if (s->need.empty()) { err = "No se pudo leer el juego de la SD."; return nullptr; }
+    s->own.size = s->sd->io->size;
+    std::string sizes, need;
+    std::vector<std::string> v;
+    for (size_t i = 0; i < s->need.size(); i++) {
+        sizes += (i ? "," : "") + std::to_string(s->sd->parts[i]);
+        if (s->need[i]) v.push_back(std::to_string(i));
+    }
+    for (size_t i = 0; i < v.size(); i++) {
+        need += (i ? "," : "") + v[i];
+        s->names += (!i ? "" : i + 1 < v.size() ? ", " : " y ") + v[i];
+    }
+    s->page = fill_in(fill_in(kPage, "/*SIZES*/", sizes), "/*NEED*/", need);
     uint32_t key;
 #ifdef __SWITCH__
     randomGet(&key, sizeof(key));

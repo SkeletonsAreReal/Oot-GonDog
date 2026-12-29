@@ -40,6 +40,7 @@ const char* const kLink[] = {"Player_Adult", "Player_Child", "Player_Child_Op"};
 const char* const kMalon[] = {"Npc_Hylia_WN_Malon_Adult", "Npc_Hylia_WC_Malon_Child", "Npc_Hylia_WC_Malon_Child"};
 const char* const kSuits[] = {"Armor_Adult_Goron", "Armor_Adult_Zora"};
 
+const char* const kSmall = "Esos archivos ya están comprimidos. Hacen falta los originales, de antes de comprimir.";
 struct Stopped {};
 uint64_t free_space(const std::string& p) {
 #ifdef _WIN32
@@ -637,7 +638,7 @@ Result run(const std::string& game, diet::State d, std::atomic<uint64_t>& done, 
             auto use = j.hd_names();
             auto names = j.floor_names(use);
             if (other && j.reduced(names)) {
-                r.err = "Esa carpeta también está comprimida. Hace falta la original.";
+                r.err = kSmall;
                 names.clear();
             }
             const bool go = r.err.empty();
@@ -652,7 +653,7 @@ Result run(const std::string& game, diet::State d, std::atomic<uint64_t>& done, 
             if (!other && (have(game) & (Hd | Floor)) != (Hd | Floor) && !j.reduced(names))
                 fail("No se pudieron crear las texturas altas o el suelo nítido.");
             if (go && other && (have(game) & (Hd | Floor)) != (Hd | Floor))
-                r.err = "Esa carpeta también está comprimida. Hace falta la original.";
+                r.err = kSmall;
         }
         core::trace("adicionales: ultimos ajustes");
         seal(game, g, j.known);

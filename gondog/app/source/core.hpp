@@ -123,7 +123,7 @@ constexpr int kRecipe = 2;
 bool found(); // ya venían recortadas de otra herramienta: se reconoció por las texturas mismas
 enum State { Unknown, NoImage, NotNeeded, Ready, Halfway, Done, Outdated, InTitle };
 State check(const std::string& game_folder);
-struct Opened { const O2nDietIo* io = nullptr; virtual ~Opened() {} };
+struct Opened { const O2nDietIo* io = nullptr; std::vector<uint64_t> parts; virtual ~Opened() {} };
 std::shared_ptr<Opened> open_image(const std::string& game_folder); // nullptr si no está
 std::shared_ptr<Opened> open_parts(const std::string& image_folder); // la carpeta con 0, 1, 2…; solo para leer
 uint32_t limit(const std::string& game_folder);                     // texture_size

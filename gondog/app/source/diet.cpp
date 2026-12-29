@@ -81,14 +81,13 @@ struct Image {
     O2nDietIo io = {this, 0, rd, wr, fl};
 
     explicit Image(const std::string& dir, bool only_read = false) {
-        (void)only_read;
 #ifdef __SWITCH__
         FsFileSystem* sd = fsdevGetDeviceFileSystem("sdmc");
         while (sd && n < 64) {
             char p[FS_MAX_PATH] = {0};
             snprintf(p, sizeof(p), "%s/%d", dir.c_str() + dir.find(':') + 1, n);
             s64 z = 0;
-            if (R_FAILED(fsFsOpenFile(sd, p, FsOpenMode_Read | FsOpenMode_Write, &f[n]))) break;
+            if (R_FAILED(fsFsOpenFile(sd, p, only_read ? FsOpenMode_Read : FsOpenMode_Read | FsOpenMode_Write, &f[n]))) break;
             if (R_FAILED(fsFileGetSize(&f[n], &z)) || z <= 0) { fsFileClose(&f[n]); break; }
 #else
         while (n < 64) {
@@ -213,7 +212,10 @@ bool found() { return g_found; }
 std::shared_ptr<Opened> open_parts(const std::string& dir) {
     struct Own : Opened {
         Image img;
-        explicit Own(const std::string& d) : img(d, true) { io = &img.io; }
+        explicit Own(const std::string& d) : img(d, true) {
+            io = &img.io;
+            parts.assign(img.size, img.size + img.n);
+        }
     };
     auto o = std::make_shared<Own>(dir);
     return o->img.n ? o : nullptr;
@@ -232,7 +234,7 @@ State check(const std::string& game) {
     if (dir.empty()) return NoImage;
     uint32_t t = texture_size(game);
     if (t != 128 && t != 256) return NotNeeded;
-    Image img(dir);
+    Image img(dir, true); // solo leer: la consola no deja abrir para escribir lo que otro tiene abierto
     if (!img.n) return NoImage;
     if (!o2n_diet_is_done(&img.io, game.c_str(), t)) {
         if (!already_cut(img, game, t)) return Ready;
