@@ -71,10 +71,13 @@ struct Status {
     bool installed = false;   // el título está en el HOME
     bool edited = false;      // los .ini no son los de esa versión
     std::string was, was_tag; // la que puso esta app, si otro programa la cambió
+    bool title_data = false;  // el juego entero viene en el título (un solo NSP) y es de ahí de donde lee
+    bool only_title = false;  // y no hay otra copia en carpetas: una versión que no sepa leerlo no abriría
     bool new_packs = false;   // shaders hechos con Ounce2NX 0.1.7 o posterior: este port no los lee
     std::string pending;      // respaldo de un cambio que quedó a medias
 };
 Status status();
+extern const char* const kNeedsNsp; // por qué no se cambia de versión con only_title
 void accept_change(); // dejar lo que puso el otro programa y no volver a preguntar
 std::vector<Backup> backups(); // el más nuevo primero
 
@@ -99,6 +102,7 @@ namespace core { extern const char* const kVersion; }
 namespace title {
 void sha256(const void* p, size_t n, uint8_t out[32]);
 std::string installed_cnmt(); // id del .cnmt.nca, "" si no está
+bool has_data(int which); // contenido adicional del NSP único: 1 el juego, 2 shaders, ajustes y adicionales
 enum Running { No, Game, Self }; // Self: esta app se abrió desde el icono del juego
 Running running();
 bool read(std::vector<core::File>& out, std::string& err);
@@ -117,7 +121,7 @@ namespace diet {
 // 1 texturas; 2 además la luz precalculada de los exteriores.
 constexpr int kRecipe = 2;
 bool found(); // ya venían recortadas de otra herramienta: se reconoció por las texturas mismas
-enum State { Unknown, NoImage, NotNeeded, Ready, Halfway, Done, Outdated };
+enum State { Unknown, NoImage, NotNeeded, Ready, Halfway, Done, Outdated, InTitle };
 State check(const std::string& game_folder);
 struct Opened { const O2nDietIo* io = nullptr; virtual ~Opened() {} };
 std::shared_ptr<Opened> open_image(const std::string& game_folder); // nullptr si no está

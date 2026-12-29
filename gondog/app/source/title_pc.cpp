@@ -26,6 +26,7 @@ std::string installed_cnmt() {
         if (n.find(".cnmt.nca") != std::string::npos) return n.substr(0, 32);
     return "";
 }
+bool has_data(int which) { const char* e = getenv("GONDOG_UNICO"); return e && atoi(e) >= which; }
 Running running() { return getenv("GONDOG_RUNNING") ? Game : getenv("GONDOG_SELF") ? Self : No; }
 bool read(std::vector<core::File>& out, std::string&) {
     for (auto& n : list()) {

@@ -179,6 +179,16 @@ std::string installed_cnmt() {
     return hex(id);
 }
 
+bool has_data(int which) {
+    Ncm ncm;
+    Store s;
+    NcmContentMetaKey k;
+    for (NcmStorageId id : {NcmStorageId_SdCard, NcmStorageId_BuiltInUser})
+        if (ncm.ok && s.open(id) && R_SUCCEEDED(ncmContentMetaDatabaseGetLatestContentMetaKey(&s.db, &k, core::kTitleId + 0x1000 + which)))
+            return true;
+    return false;
+}
+
 Running running() {
     u64 pid = 0, id = 0, me = 0;
     bool yes = false;

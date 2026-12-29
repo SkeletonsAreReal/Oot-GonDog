@@ -6,6 +6,8 @@
     {"95935f79007ccd0c0653c07bf26791b3", "prueba090", "Prueba 90", ""},
     {"6b2f3b48a6da83b1f8933e13ae1d494d", "", "Prueba 81", ""},
     // Sin publicar: solo para reconocerlas.
+    {"c26eb57bd43d10cb3c0ba19097e030d3", "", "Prueba 131", "un solo NSP"},
+    {"7b7cb5d8d7eb11239ea5ad0fbf86814d", "", "Prueba 100", "un solo NSP"},
     {"db6d2fa343128dafffd817ec6977917c", "", "Prueba 79", ""},
     {"c20752c7f0bdd5b07d0d9f42dc400437", "", "Prueba 78", ""},
     {"1bef58d66784f86ad80374394c95da87", "", "Prueba 77", ""},

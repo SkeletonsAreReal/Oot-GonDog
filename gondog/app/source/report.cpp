@@ -188,7 +188,7 @@ void trim(const std::string& dir) {
 } // namespace
 
 bool make(const Answers& a, const core::Status& st, diet::State textures, Report& r, std::string& err) {
-    const char* tex[] = {"sin saber", "no encuentra la imagen", "no hace falta", "sin comprimir", "a medias", "comprimidas", "comprimidas, hay mejora"};
+    const char* tex[] = {"sin saber", "no encuentra la imagen", "no hace falta", "sin comprimir", "a medias", "comprimidas", "comprimidas, hay mejora", "en un solo NSP"};
     char when[32];
     time_t now = time(nullptr);
     strftime(when, sizeof(when), "%Y-%m-%d %H:%M", localtime(&now));

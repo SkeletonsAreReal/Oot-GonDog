@@ -295,7 +295,11 @@ bool matches(const Done& p, const Bytes& table) {
 // La tabla de tamaños de cada paquete, sobre la que tiene el juego AHORA. Comprimir texturas la cambia, y el NSP
 // rechaza un paquete hecho sobre otra. La nueva se agrega al final y luego se cambian 32 bytes: si se va la luz
 // queda la de antes.
-void seal(const std::string& game, const Game& g) {
+// Lo que pide cada archivo no cambia al comprimir: si el paquete ya tuvo tabla, sus valores se copian de ella. Y al
+// crearlo aquí ya se saben sus tamaños (known). Lo demás hay que leerlo: miles de saltos en la SD, minutos.
+struct Sizes { uint64_t now = 0, was = 0; }; // descomprimido: el del paquete y el que tiene el juego (0: sin saber)
+using Known = std::map<std::string, Sizes>;
+void seal(const std::string& game, const Game& g, const Known& known = {}) {
     const Bytes old = g.packed(g.table);
     std::map<std::string, Done> have;
     bool stale = false;
@@ -309,14 +313,33 @@ void seal(const std::string& game, const Game& g) {
     Table t(g.plain(old));
     auto grow = [&](const Done& d, bool raise) {
         FILE* f = fopen(d.path.c_str(), "rb");
+        const Done::Ent& last = d.e.back();
+        if (f && last.was > 1 && last.len < (16u << 20)) {
+            Bytes z(last.len);
+            if (!fseeko(f, last.at, SEEK_SET) && fread(z.data(), 1, z.size(), f) == z.size()) {
+                fclose(f);
+                Table had(g.plain(z));
+                for (size_t i = 0; i + 1 < d.e.size(); i++) {
+                    std::string key = d.e[i].name.substr(0, d.e[i].name.size() - 3);
+                    uint32_t v = had.get(key);
+                    t.set(key, raise ? std::max(v, t.get(key)) : v);
+                }
+                return;
+            }
+        }
         for (size_t i = 0; f && i + 1 < d.e.size(); i++) {
-            uint8_t h[18] = {};
-            size_t n = std::min<uint64_t>(18, d.e[i].len);
-            if (fseeko(f, d.e[i].at, SEEK_SET) || fread(h, 1, n, f) != n) { fclose(f); f = nullptr; break; }
-            unsigned long long now = ZSTD_getFrameContentSize(h, n);
-            if (now >= ZSTD_CONTENTSIZE_ERROR) continue;
+            auto k0 = known.find(d.e[i].name);
+            unsigned long long now = k0 == known.end() ? 0 : k0->second.now;
+            if (!now) {
+                uint8_t h[18] = {};
+                size_t n = std::min<uint64_t>(18, d.e[i].len);
+                if (fseeko(f, d.e[i].at, SEEK_SET) || fread(h, 1, n, f) != n) { fclose(f); f = nullptr; break; }
+                now = ZSTD_getFrameContentSize(h, n);
+                if (now >= ZSTD_CONTENTSIZE_ERROR) continue;
+            }
+            const uint64_t before = k0 != known.end() && k0->second.was ? k0->second.was : g.plain_size(d.e[i].name);
             std::string key = d.e[i].name.substr(0, d.e[i].name.size() - 3); // sin .zs
-            int64_t was = t.get(key), v = was + (int64_t)now - (int64_t)g.plain_size(d.e[i].name);
+            int64_t was = t.get(key), v = was + (int64_t)now - (int64_t)before;
             for (int k = 0; k < 3; k++) { // un modelo cambiado pide lo del que pida más de los dos
                 std::string q = model(kMalon[k]);
                 if (key != model(kLink[k])) continue;
@@ -382,6 +405,9 @@ struct Job {
     uint32_t limit;
     std::atomic<uint64_t>&done, &total;
     const std::atomic<bool>& stop;
+    Known known = {};
+    // was: lo que ocupa en la copia de donde salió, que solo es la del juego si no viene de la PC.
+    void note(const std::string& name, uint64_t now, uint64_t was) { known[name] = {now, &src == &g ? was : 0}; }
     void tick(uint64_t n) {
         done += n;
         if (stop) throw Stopped();
@@ -425,6 +451,7 @@ struct Job {
             if (cut < d.size() && each_texture(d, 5, false)) {
                 each_texture(d, 5, true);
                 p.add(t, g.pack_like(z, d, 9));
+                note(t, d.size(), d.size());
             }
             tick(z.size());
         }
@@ -480,13 +507,14 @@ struct Job {
                 Bytes z = src.packed(names[i]), d = src.plain(z);
                 tick(z.size());
                 if (!each_texture(d, 6, false)) continue;
-                size_t cut = cut_size(d, limit);
+                size_t cut = cut_size(d, limit), whole = d.size();
                 int64_t m = o2n_diet_bntx_cap(d.data(), d.size(), floor_cap(names[i]));
                 if (m < 0) continue;
                 if (m > 0) d.resize(m);
                 if (d.size() <= cut) continue;
                 if (!each_texture(d, 5, true)) fail("Una textura quedó mal: " + names[i]);
                 p.add(names[i], g.pack_like(z, d, 6));
+                note(names[i], d.size(), whole);
             }
             if (k < kFloors ? p.n < kFloorEach : !p.n || i < names.size()) return false; // recortadas, u otra versión del juego
             p.close(g.table);
@@ -626,7 +654,9 @@ Result run(const std::string& game, diet::State d, std::atomic<uint64_t>& done, 
             if (go && other && (have(game) & (Hd | Floor)) != (Hd | Floor))
                 r.err = "Esa carpeta también está comprimida. Hace falta la original.";
         }
-        seal(game, g);
+        core::trace("adicionales: ultimos ajustes");
+        seal(game, g, j.known);
+        core::trace("adicionales: listos");
         if (!core::update_ini(game)) fail("No se pudieron escribir los ajustes.");
         r.rc = 0;
     } catch (const Stopped&) {

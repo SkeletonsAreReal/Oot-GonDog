@@ -24,6 +24,8 @@ const Known kKnown[] = {
 #include "known.inc"
 };
 
+constexpr const char* kOneNsp = "un solo NSP"; // en known.inc: lee el juego desde el título
+
 std::string str(const json& j, const char* k) {
     auto it = j.find(k);
     return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
@@ -166,6 +168,7 @@ bool apply(const std::vector<File>& files, const Bytes& game, const Bytes& setti
            const std::string& label, const std::string& tag, bool edited, const Say& say, std::string& err) {
     Working w;
     Status st = status();
+    if (st.only_title && st.pending.empty()) { err = kNeedsNsp; return false; }
     if (st.folder.empty()) { err = "No encuentro el juego en la SD."; return false; }
     if (title::running() == title::Game) { err = "Zelda está abierto. Ciérralo desde el menú HOME."; return false; }
     std::string pend = data("pendiente.json"), id = st.pending;
@@ -200,6 +203,8 @@ bool apply(const std::vector<File>& files, const Bytes& game, const Bytes& setti
     return true;
 }
 } // namespace
+
+const char* const kNeedsNsp = "Tienes el juego en un solo NSP, y esa versión no sabe leerlo: Zelda dejaría de abrir. Actualízalo con otro NSP.";
 
 void trace(const char* step) {
     static bool first = true;
@@ -450,6 +455,13 @@ Status status() {
     json j;
     if (load_json(data("pendiente.json"), j)) s.pending = str(j, "backup");
     if (!s.installed) { s.label = "Sin instalar"; return s; }
+    if (title::has_data(1)) {
+        bool reads = true; // las conocidas que no son de un solo NSP leen las carpetas
+        for (auto& k : kKnown)
+            if (cnmt == k.cnmt) reads = !strcmp(k.notes, kOneNsp);
+        s.title_data = reads;
+        s.only_title = reads && (s.folder.empty() || !diet::open_image(s.folder));
+    }
     json e;
     if (load_json(data("estado.json"), e) && str(e, "cnmt") == cnmt) {
         s.label = str(e, "label");
@@ -461,6 +473,10 @@ Status status() {
     s.label = "Otra versión";
     for (auto& k : kKnown)
         if (cnmt == k.cnmt) { s.label = k.name; s.tag = k.tag; }
+    if (s.title_data) { // no es un cambio de otro programa: así se instala
+        if (s.label == "Otra versión") s.label = "Zelda en un NSP";
+        return s;
+    }
     if (!s.tag.empty()) return s;
     s.was = str(e, "label");
     s.was_tag = str(e, "tag");

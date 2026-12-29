@@ -263,7 +263,9 @@ Result run(const std::string& game, std::atomic<uint64_t>& done, std::atomic<uin
         if (!img.n) r.rc = -1;
         else if (!cut) r.rc = o2n_diet_run(&img.io, game.c_str(), t, progress, &p, &st, e, sizeof(e));
         else r.rc = 0;
+        core::trace(r.rc == 0 ? "comprimir: texturas listas, sigue la luz" : r.rc == 1 ? "comprimir: en pausa" : "comprimir: error");
         if (r.rc == 0 && recipe() >= 2) r.rc = o2n_diet_lights(&img.io, game.c_str(), &r.lights, &r.lights_left, e, sizeof(e));
+        core::trace("comprimir: luz lista");
         r.err = e;
         r.cut = st.cut;
         if (r.rc == 0) {

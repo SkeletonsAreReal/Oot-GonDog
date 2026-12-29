@@ -102,13 +102,19 @@ void list_versions(Model& m) {
         add(b.label, b.id, false);
     }
 }
+// Lo que hay que saber del juego para la sección Adicionales. Lee la SD: nunca en el hilo de la pantalla.
+void look(Model& m) {
+    core::trace("revisar texturas");
+    m.diet = m.st.title_data ? diet::InTitle : diet::check(m.st.folder);
+    core::trace("revisar personaje");
+    m.mods = {};
+    if (m.st.title_data) m.mods.have = title::has_data(2) ? 7 : 0;
+    else m.mods = mods::check(m.st.folder, m.diet);
+}
 void load_local(Model& m) {
     core::trace("leer version instalada");
     m.st = core::status();
-    core::trace("revisar texturas");
-    m.diet = diet::check(m.st.folder);
-    core::trace("revisar personaje");
-    m.mods = mods::check(m.st.folder, m.diet);
+    look(m);
     core::trace("armar lista");
     list_versions(m);
     core::trace("lista completa");
@@ -160,6 +166,7 @@ struct Compress {
     std::atomic<bool> second{false};
     diet::Result res;
     mods::Result made;
+    Model after; // cómo quedó
     std::thread th;
     float t0 = app::time(), bar = 0;
     std::shared_ptr<lan::Source> pc; // las texturas enteras, desde el navegador de una PC
@@ -182,8 +189,15 @@ struct Compress {
                 second = character;
                 res = diet::run(f, done, total, stop);
                 // La compresión cambia la tabla de tamaños: los de Personaje se ajustan a la nueva.
-                if (res.rc == 0) mods::reseal(f);
+                if (res.rc == 0) {
+                    core::trace("ajustar adicionales");
+                    std::string e = mods::reseal(f);
+                    if (!e.empty()) core::trace(("ajustar adicionales: " + e).c_str());
+                }
             }
+            after.st = core::status();
+            look(after);
+            core::trace("trabajo terminado");
             end = true;
         });
     }
@@ -335,6 +349,10 @@ struct Home : Screen {
     void install(const Version& v, bool packs_ok = false) {
         if (g.st.new_packs && !packs_ok) {
             warn_packs([this, v] { install(v, true); });
+            return;
+        }
+        if (g.st.only_title) {
+            app::dialog("No se puede cambiar así", core::kNeedsNsp);
             return;
         }
         if (g.st.folder.empty()) {
@@ -606,10 +624,12 @@ struct Home : Screen {
         diet::Result r = job->res;
         mods::Result c = job->made;
         const bool character = job->character, both = character && job->squeeze;
+        if (!job->after.st.label.empty()) { // vacío: ni siquiera empezó
+            g.st = job->after.st;
+            g.diet = job->after.diet;
+            g.mods = job->after.mods;
+        }
         job.reset();
-        g.diet = diet::check(g.st.folder);
-        g.mods = mods::check(g.st.folder, g.diet);
-        g.st = core::status();
         if (character) {
             if (c.rc < 0 && both) app::dialog("No se pudo preparar", c.err + " No se comprimió nada: no has perdido nada.");
             else if (c.rc < 0) app::dialog("No se pudo agregar", c.err);
@@ -736,8 +756,10 @@ struct Home : Screen {
         char pc[16], tm[24];
         snprintf(pc, sizeof(pc), "%d %%", (int)(p * 100));
         snprintf(tm, sizeof(tm), "%d:%02d", s / 60, s % 60);
-        rd::text(job->stop ? "Pausando…" : t ? (job->character && !job->second ? "Agregando" : "Aligerando el juego") : "Leyendo el juego…", x, y, 30, T.text, rd::Left, 0, true);
-        rd::text("No apagues la consola. Mejor si está cargando.", x, y + 48, 19, T.sub);
+        const bool last = t && job->done >= t; // ya no hay nada que contar, pero falta guardar
+        if (last) snprintf(pc, sizeof(pc), "99 %%");
+        rd::text(job->stop ? "Pausando…" : last ? "Últimos ajustes…" : t ? (job->character && !job->second ? "Agregando" : "Aligerando el juego") : "Leyendo el juego…", x, y, 30, T.text, rd::Left, 0, true);
+        rd::text(last ? "Ya casi. Puede tardar un poco: no apagues la consola." : "No apagues la consola. Mejor si está cargando.", x, y + 48, 19, T.sub);
         rd::rect(x, y + 120, w, 16, 8, T.field);
         if (job->bar > 0.004f) ui::bar(x, y + 116, std::max(24.f, w * job->bar), 24);
         rd::text(pc, x, y + 154, 22, T.text, rd::Left, 0, true);
@@ -753,7 +775,8 @@ struct Home : Screen {
         const std::string l = prepare_button();
         const bool light = g.diet == diet::Done || g.diet == diet::Outdated, lost = light && (m.have & 6) != 6;
         std::string a, b;
-        if (g.diet == diet::Halfway) { a = "Falta terminar"; b = "Se cortó a la mitad. Termínalo antes de abrir el juego."; }
+        if (g.diet == diet::InTitle) { a = "Listo"; b = "Tienes el juego en un solo NSP: ya viene preparado."; }
+        else if (g.diet == diet::Halfway) { a = "Falta terminar"; b = "Se cortó a la mitad. Termínalo antes de abrir el juego."; }
         else if (!m.image) { a = "Falta el juego"; b = "No encuentro romfs.o2n-image en la carpeta del juego."; }
         else if (!m.version) { a = "Instala antes la Prueba 130"; b = "Está en Versiones. Después vuelve aquí."; }
         else if (l == "Preparar") { a = "Prepara el juego"; b = "Un solo botón lo hace todo. Puede tardar varios minutos."; }
@@ -764,7 +787,7 @@ struct Home : Screen {
         const char* names[] = {"Jugar con Malon", "Link con texturas altas", "Suelo nítido", "Juego más ligero"};
         const char* groups[] = {"Mod", "Visual", "", "Memoria"};
         for (int i = 0; i < 4; i++) {
-            bool on = i == 3 ? g.diet == diet::Done : m.have >> i & 1;
+            bool on = i == 3 ? g.diet == diet::Done || g.diet == diet::InTitle : m.have >> i & 1;
             float ly = y + 116 + i * 44;
             rd::text(groups[i], x, ly, 20, T.sub, rd::Left, 120, true);
             const float ix = x + 130;
