@@ -596,6 +596,7 @@ struct Home : Screen {
             gd_mode = mode;
             gd_en = !gd_use_spanish(mode, gd_system_es);
             list_versions(g);
+            ver = std::clamp(ver, 0, std::max(0, (int)g.ver.size() - 1));
             scroll = 0;
             if (!g.net_err.empty()) g.net_err = tr_ui("No se pudo obtener la lista. Reintenta.", "Could not load the version list. Try again.");
             app::toast(mode == GD_AUTO
