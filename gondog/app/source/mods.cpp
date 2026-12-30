@@ -546,7 +546,8 @@ bool ini_ok(const Bytes& b) {
     std::string s = "\n" + std::string(b.begin(), b.end());
     return s.find("\nmenu = ") != std::string::npos && s.find("\nlive = ") != std::string::npos;
 }
-Bytes ini(const Bytes& b, unsigned h) {
+static Bytes menu_ini(const Bytes& b, unsigned h, bool english) {
+    auto label = [english](const char* es, const char* en) { return english ? en : es; };
     if (!ini_ok(b)) return b; // un NSP viejo no abre con líneas que no conoce
     std::vector<std::string> v;
     std::string nl = "\n";
@@ -558,11 +559,11 @@ Bytes ini(const Bytes& b, unsigned h) {
         if (!line_is_ours(l)) v.push_back(l);
     }
     std::vector<std::string> add;
-    std::string menu = tr_ui("menu = Personaje", "menu = Character");
-    if (h & Malon) { add.insert(add.end(), {tr_ui("option = mod:link on Modelo: Link", "option = mod:link on Model: Link"), tr_ui("option = mod:malon off Modelo: Malon", "option = mod:malon off Model: Malon")}); menu += " mod"; }
-    if (h & Hd) { add.insert(add.end(), {tr_ui("option = tex:normal on Texturas: Normal", "option = tex:normal on Textures: Normal"), tr_ui("option = tex:alta off Texturas: Alta", "option = tex:alta off Textures: High")}); menu += " tex"; }
+    std::string menu = label("menu = Personaje", "menu = Character");
+    if (h & Malon) { add.insert(add.end(), {label("option = mod:link on Modelo: Link", "option = mod:link on Model: Link"), label("option = mod:malon off Modelo: Malon", "option = mod:malon off Model: Malon")}); menu += " mod"; }
+    if (h & Hd) { add.insert(add.end(), {label("option = tex:normal on Texturas: Normal", "option = tex:normal on Textures: Normal"), label("option = tex:alta off Texturas: Alta", "option = tex:alta off Textures: High")}); menu += " tex"; }
     if (h & Floor) {
-        add.insert(add.end(), {tr_ui("option = sue:normal on Suelo: Normal", "option = sue:normal on Ground detail: Normal"), tr_ui("option = sue:nitido off Suelo: Nítido", "option = sue:nitido off Ground detail: Enhanced")});
+        add.insert(add.end(), {label("option = sue:normal on Suelo: Normal", "option = sue:normal on Ground detail: Normal"), label("option = sue:nitido off Suelo: Nítido", "option = sue:nitido off Ground detail: Enhanced")});
         for (int i = 1; i <= kFloors; i++) add.push_back("mod = @sue:nitido " + floor_name(i));
         menu += " sue";
     }
@@ -579,6 +580,11 @@ Bytes ini(const Bytes& b, unsigned h) {
     return Bytes(s.begin(), s.end());
 }
 
+Bytes ini(const Bytes& b, unsigned h) {
+    // El runtime traduce las etiquetas. El archivo no depende del idioma de la app.
+    return menu_ini(b, h, false);
+}
+
 Info check(const std::string& game, diet::State d) {
     Info r;
     if (game.empty()) return r;
@@ -587,7 +593,8 @@ Info check(const std::string& game, diet::State d) {
     r.version = core::read_file(game + "/game.ini", b) && ini_ok(b);
     r.have = have(game);
     r.originals = d == diet::Ready && !core::exists(game + "/texture-diet.list");
-    r.listed = ini(b, r.have) == b;
+    // Las primeras versiones bilingües también guardaban etiquetas en inglés.
+    r.listed = ini(b, r.have) == b || menu_ini(b, r.have, true) == b;
     if (r.have && r.image) try {
             Game g(diet::open_image(game));
             Bytes t = g.packed(g.table);
